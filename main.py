@@ -1,53 +1,52 @@
 """
-Nine-Tank Crude Storage Optimizer — Streamlit App
-Run locally:  streamlit run main.py
+Nine-Tank Crude Storage Optimizer — Full Operational Tool
+Run:  streamlit run main.py
 """
 
-import numpy as np
+import streamlit as st
 import pandas as pd
+import numpy as np
 from scipy.optimize import minimize
 import plotly.graph_objects as go
-import streamlit as st
+from plotly.subplots import make_subplots
+from datetime import datetime, timedelta
+from io import BytesIO
+from docx import Document
+from docx.shared import Pt, RGBColor, Inches
+
+st.set_page_config(page_title="Nine-Tank Crude Optimizer",
+                   page_icon="🛢️", layout="wide")
 
 # ============================================================
-# PAGE CONFIG (must be first Streamlit call)
+# CORE DATABASE (default crudes; overwritten by uploaded assays)
 # ============================================================
-st.set_page_config(
-    page_title="Nine-Tank Crude Optimizer",
-    page_icon="🛢️",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-# ============================================================
-# CRUDE DATABASE
-# ============================================================
-CRUDES = {
+DEFAULT_CRUDES = {
     "Kirkuk": {
         "api": 34.2, "sg": 0.8539, "visc_20": 8.684,
-        "asphaltenes": 2.7, "sulphur": 2.24,
+        "asphaltenes": 2.7, "sulphur": 2.24, "pour_point": -57,
         "sara": {"S": 60.0, "A": 25.0, "R": 12.3, "As": 2.7},
+        "settle_h": 24.0,
     },
     "Basrah Medium": {
         "api": 28.2, "sg": 0.8860, "visc_20": 25.84,
-        "asphaltenes": 3.4, "sulphur": 3.54,
+        "asphaltenes": 3.4, "sulphur": 3.54, "pour_point": -51,
         "sara": {"S": 50.0, "A": 28.0, "R": 18.6, "As": 3.4},
+        "settle_h": 72.0,
     },
-    "Turkish Blend": {
+    "Turkish Blend (15 API)": {
         "api": 15.0, "sg": 0.9659, "visc_20": 200.0,
-        "asphaltenes": 7.0, "sulphur": 4.5,
+        "asphaltenes": 7.0, "sulphur": 4.5, "pour_point": -20,
         "sara": {"S": 35.0, "A": 30.0, "R": 28.0, "As": 7.0},
+        "settle_h": 120.0,  # assumes heating to ~70°C
     },
 }
 
-TANK_CAPACITY = 100_000.0
-TANK_HEEL     =   5_000.0
-TANK_ULLAGE   =   3_000.0
-TANK_SEDIMENT =   2_000.0
-WORKING_CAP   = TANK_CAPACITY - TANK_HEEL - TANK_ULLAGE - TANK_SEDIMENT
-TANK_DIAMETER = 80.0
-TANK_HEIGHT   = 20.0
-NUM_TANKS     = 9
+# Session-state crude database (so uploads persist)
+if "crudes" not in st.session_state:
+    st.session_state.crudes = DEFAULT_CRUDES.copy()
+
+if "assay_log" not in st.session_state:
+    st.session_state.assay_log = []
 
 # ============================================================
 # PHYSICS HELPERS
@@ -55,365 +54,881 @@ NUM_TANKS     = 9
 def api_to_sg(api): return 141.5 / (api + 131.5)
 def sg_to_api(sg):  return 141.5 / sg - 131.5
 
-def settling_velocity(d_m, rho_oil, rho_water=1000.0, mu_pas=0.01):
-    return (rho_water - rho_oil) * d_m**2 * 9.81 / (18 * mu_pas)
+def viscosity_at(crude, T_C):
+    mu20 = crude["visc_20"]
+    return mu20 * np.exp(-0.025 * (T_C - 20.0))
 
-def settling_time(depth_m, d_m, rho_oil, mu_pas):
-    v = settling_velocity(d_m, rho_oil, mu_pas=mu_pas)
-    return depth_m / v if v > 0 else float("inf")
+def settling_time_hours(api, visc_20, depth_m=15.0, d_um=100.0, T_C=20.0):
+    sg = api_to_sg(api)
+    rho = sg * 1000.0
+    mu = visc_20 * (rho / 1000.0) * np.exp(-0.025 * (T_C - 20.0))  # cP
+    mu *= 1e-3  # Pa·s
+    d = d_um * 1e-6
+    delta = 1000.0 - rho
+    v = delta * d**2 * 9.81 / (18.0 * mu)
+    return (depth_m / v) / 3600.0 if v > 0 else 1e9
 
-def energy_dissipation(v_ms, D_m, f=0.02):
-    return f * v_ms**3 / (2 * D_m)
-
-def crude_viscosity_Pas(name, temp_C=20.0):
-    c = CRUDES[name]
-    rho = c["sg"] * 1000.0
-    mu20 = c["visc_20"] * 1e-3 * (rho / 1000.0)
-    if temp_C == 20:
-        return mu20
-    return mu20 * np.exp(-0.02 * (temp_C - 20))
-
-def blend_cii(fractions, names):
-    S  = sum(fractions[i] * CRUDES[n]["sara"]["S"]  for i, n in enumerate(names))
-    A  = sum(fractions[i] * CRUDES[n]["sara"]["A"]  for i, n in enumerate(names))
-    R  = sum(fractions[i] * CRUDES[n]["sara"]["R"]  for i, n in enumerate(names))
-    As = sum(fractions[i] * CRUDES[n]["sara"]["As"] for i, n in enumerate(names))
+def blend_cii(names, fracs, db):
+    S  = sum(fracs[i] * db[names[i]]["sara"]["S"]  for i in range(len(names)))
+    A  = sum(fracs[i] * db[names[i]]["sara"]["A"]  for i in range(len(names)))
+    R  = sum(fracs[i] * db[names[i]]["sara"]["R"]  for i in range(len(names)))
+    As = sum(fracs[i] * db[names[i]]["sara"]["As"] for i in range(len(names)))
     return (S + As) / (R + A)
 
-def optimize_blend(target_api, names, cii_target=0.7):
-    target_sg = api_to_sg(target_api)
-    sgs = np.array([CRUDES[n]["sg"] for n in names])
-    n = len(names)
+def cii_status(cii):
+    if cii < 0.70: return "Stable", "🟢"
+    if cii < 0.90: return "Borderline", "🟡"
+    return "Unstable — asphaltene precipitation risk", "🔴"
 
-    def objective(x):
-        return abs(blend_cii(x, names) - cii_target)
+# ============================================================
+# ASSAY FILE PARSER
+# ============================================================
+def parse_assay(file) -> dict:
+    """Parse a BP-style crude assay .xls/.xlsx file and return a dict."""
+    try:
+        xls = pd.ExcelFile(file)
+        engine = "openpyxl" if file.name.endswith("xlsx") else "xlrd"
+        df = pd.read_excel(xls, sheet_name="Summary", header=None,
+                           engine=engine)
+    except Exception as e:
+        raise RuntimeError(f"Could not open file: {e}")
 
-    cons = (
-        {"type": "eq", "fun": lambda x: np.sum(x) - 1.0},
-        {"type": "eq", "fun": lambda x: np.dot(x, sgs) - target_sg},
-    )
-    bounds = [(0.0, 1.0)] * n
-    x0 = np.ones(n) / n
-    res = minimize(objective, x0, method="SLSQP", bounds=bounds, constraints=cons)
-    if not res.success:
+    result = {"source": file.name}
+
+    def grab(label, row_iter):
+        for _, row in row_iter:
+            for j, v in enumerate(row):
+                if isinstance(v, str) and label.lower() in v.lower():
+                    for k in range(j + 1, min(j + 6, len(row))):
+                        if isinstance(row[k], (int, float)) and not pd.isna(row[k]):
+                            return float(row[k])
         return None
-    x = res.x
-    return x, np.dot(x, sgs), sg_to_api(np.dot(x, sgs)), blend_cii(x, names)
+
+    # Find the label rows
+    result["api"] = grab("Gravity (°API)", df.iterrows())
+    result["sulphur"] = grab("Sulphur (%wt)", df.iterrows())
+    result["visc_20"] = grab("Viscosity at 20", df.iterrows())
+    if result["visc_20"] is None:
+        result["visc_20"] = grab("Viscosity at 30", df.iterrows())
+
+    # Asphaltenes — the crude-column value is in column B (index 1)
+    for _, row in df.iterrows():
+        vals = list(row)
+        for j, v in enumerate(vals):
+            if isinstance(v, str) and "Asphaltenes" in v:
+                # Walk forward until a number
+                for k in range(j + 1, len(vals)):
+                    if isinstance(vals[k], (int, float)) and not pd.isna(vals[k]):
+                        result["asphaltenes"] = float(vals[k])
+                        break
+                break
+        if "asphaltenes" in result:
+            break
+
+    # Pour point
+    result["pour_point"] = grab("Pour Point", df.iterrows())
+
+    # Fill missing SG from API
+    if result.get("api"):
+        result["sg"] = api_to_sg(result["api"])
+    else:
+        raise ValueError("Could not find API gravity in the assay.")
+
+    # Missing defaults
+    result.setdefault("sulphur", 2.0)
+    result.setdefault("visc_20", 10.0)
+    result.setdefault("asphaltenes", 3.0)
+    result.setdefault("pour_point", -30.0)
+
+    # Estimate SARA (heuristic — real assay does not report SARA directly)
+    ash = result["asphaltenes"]
+    api = result["api"]
+    # Saturates decrease with heavier crude
+    sats = max(30.0, min(65.0, 75.0 - 0.9 * (api - 15)))
+    resins = max(8.0, min(30.0, 25.0 - 0.4 * (api - 15)))
+    arom = max(15.0, min(35.0, 100.0 - sats - resins - ash))
+    result["sara"] = {"S": sats, "A": arom, "R": resins, "As": ash}
+
+    # Settling time (24h baseline at 150 μm target)
+    result["settle_h"] = round(
+        settling_time_hours(api, result["visc_20"], depth_m=15, d_um=150), 1
+    )
+    result["settle_h"] = max(12.0, min(result["settle_h"], 240.0))
+
+    return result
 
 # ============================================================
-# 3D VISUALIZATION
+# TANK SCHEDULER (the core engine)
 # ============================================================
-def build_3d_figure(tank_state):
-    colors = {
-        "Kirkuk":        "rgba(200,110, 50,0.75)",
-        "Basrah Medium": "rgba( 70,140,200,0.75)",
-        "Turkish Blend": "rgba( 90, 40, 40,0.85)",
-        "Water":         "rgba( 40,110,220,0.70)",
-        "Empty":         "rgba(220,220,220,0.10)",
-    }
+def schedule_cargoes(cargoes, db, config, tank_dedication=None):
+    """
+    Greedy scheduler. Each cargo gets:
+      - tank assignment (with mismatch penalty)
+      - fill start/end, fill rate
+      - settle end (based on crude settling time)
+      - discharge start/end
+      - tank availability for next cargo
+    """
+    NUM_TANKS = 9
+    WORKING_CAP = 90_000.0
+
+    tank_avail = {i: datetime(2024, 1, 1) for i in range(NUM_TANKS)}
+    tank_last = {i: None for i in range(NUM_TANKS)}
+    ops = []
+
+    # Optional dedication (dict: tank_id -> crude name)
+    dedication = tank_dedication or {}
+
+    def pick_tank(crude, vol, eta):
+        best = None
+        best_score = float("inf")
+        for tid in range(NUM_TANKS):
+            # Dedicated tanks only for their crude
+            if dedication:
+                if tid in dedication and dedication[tid] != crude and dedication[tid] != "Any":
+                    continue
+            avail = tank_avail[tid]
+            last = tank_last[tid]
+
+            if last == crude or last is None:
+                # Compatible — no cleaning
+                ready = max(avail, eta)
+                if vol <= WORKING_CAP:
+                    score = ready
+                else:
+                    score = ready + timedelta(hours=72)  # split penalty
+            else:
+                # Mismatch — needs 48h cleaning
+                ready = max(avail + timedelta(hours=48), eta)
+                score = ready + timedelta(hours=100)  # mismatch penalty
+
+            if score < best_score:
+                best_score = score
+                best = tid
+        return best
+
+    # Sort cargoes by ETA
+    cargoes = sorted(cargoes, key=lambda c: c["eta"])
+
+    for cargo in cargoes:
+        crude = cargo["crude"]
+        vol = float(cargo["volume"])
+        eta = cargo["eta"]
+
+        tid = pick_tank(crude, vol, eta)
+        if tid is None:
+            st.warning(f"No tank available for {crude} at {eta}")
+            continue
+
+        start_fill = max(tank_avail[tid], eta)
+
+        # Fill rate
+        pipe_A = np.pi * (config["pipe_dia"] / 2.0) ** 2
+        Q1 = config["v1"] * pipe_A * 3600.0  # m³/h at v1
+        Q2 = config["v2"] * pipe_A * 3600.0  # m³/h at v2
+
+        sub_vol = min(vol * 0.10, WORKING_CAP * 0.10)
+        rest_vol = vol - sub_vol
+        t_sub = sub_vol / Q1 if Q1 > 0 else 0
+        t_rest = rest_vol / Q2 if Q2 > 0 else 0
+        fill_h = t_sub + t_rest
+        end_fill = start_fill + timedelta(hours=fill_h)
+
+        # Settling
+        settle_h = db[crude]["settle_h"]
+        end_settle = end_fill + timedelta(hours=settle_h)
+
+        # Discharge
+        discharge_h = vol / config["Q_dis"]
+        end_dis = end_settle + timedelta(hours=discharge_h)
+
+        # Cleaning
+        end_clean = end_dis + timedelta(hours=48)
+
+        ops.append({
+            "tank": tid + 1,
+            "crude": crude,
+            "volume_m3": vol,
+            "fill_start": start_fill,
+            "fill_end": end_fill,
+            "fill_hours": round(fill_h, 1),
+            "fill_rate_high": round(Q2, 0),
+            "fill_rate_low": round(Q1, 0),
+            "settle_hours": settle_h,
+            "settle_end": end_settle,
+            "discharge_hours": round(discharge_h, 1),
+            "discharge_end": end_dis,
+            "tank_ready": end_clean,
+        })
+
+        tank_avail[tid] = end_clean
+        tank_last[tid] = crude
+
+    return ops
+
+def schedule_gantt(ops):
     fig = go.Figure()
-    for i, t in enumerate(tank_state):
-        r, c = divmod(i, 3)
-        xc = c * TANK_DIAMETER * 1.6 + TANK_DIAMETER
-        yc = r * TANK_DIAMETER * 1.6 + TANK_DIAMETER
-        theta = np.linspace(0, 2*np.pi, 60)
-
-        # shell
-        z = np.linspace(0, TANK_HEIGHT, 8)
-        T, Z = np.meshgrid(theta, z)
-        fig.add_trace(go.Surface(
-            x=xc + TANK_DIAMETER/2*np.cos(T),
-            y=yc + TANK_DIAMETER/2*np.sin(T),
-            z=Z, opacity=0.08, showscale=False,
-            colorscale=[[0, "#999"], [1, "#999"]],
-            name=f"Tank-{i+1} shell",
-            showlegend=False,
+    colors = {
+        "fill":   "#3498db",
+        "settle": "#f39c12",
+        "dis":    "#2ecc71",
+        "clean":  "#95a5a6",
+    }
+    for op in ops:
+        y = f"Tank-{op['tank']}"
+        fig.add_trace(go.Bar(
+            x=[(op["fill_end"] - op["fill_start"]).total_seconds()/3600],
+            y=[y], base=[op["fill_start"]], orientation="h",
+            marker_color=colors["fill"], name="Fill",
+            hovertext=f"{op['crude']} — fill {op['fill_hours']} h",
+            showlegend=(op is ops[0]),
         ))
-
-        # water layer
-        wl = t.get("water", 0.0)
-        if wl > 0.1:
-            zw = np.linspace(0, wl, 4)
-            Tw, Zw = np.meshgrid(theta, zw)
-            fig.add_trace(go.Surface(
-                x=xc + (TANK_DIAMETER/2 - 0.4)*np.cos(Tw),
-                y=yc + (TANK_DIAMETER/2 - 0.4)*np.sin(Tw),
-                z=Zw, opacity=0.9, showscale=False,
-                colorscale=[[0, colors["Water"]], [1, colors["Water"]]],
-                name=f"Tank-{i+1} water",
-                showlegend=False,
-            ))
-
-        # crude layer
-        lvl = t["level"]
-        crude = t["crude"]
-        if lvl > wl + 0.1:
-            zc = np.linspace(wl, lvl, 8)
-            Tc, Zc = np.meshgrid(theta, zc)
-            fig.add_trace(go.Surface(
-                x=xc + (TANK_DIAMETER/2 - 0.4)*np.cos(Tc),
-                y=yc + (TANK_DIAMETER/2 - 0.4)*np.sin(Tc),
-                z=Zc, opacity=0.85, showscale=False,
-                colorscale=[[0, colors[crude]], [1, colors[crude]]],
-                name=f"Tank-{i+1} {crude}",
-                showlegend=False,
-            ))
-
-        # label
-        fig.add_trace(go.Scatter3d(
-            x=[xc], y=[yc], z=[TANK_HEIGHT + 2.5],
-            mode="text",
-            text=[f"Tank-{i+1}<br>{crude}"],
-            textfont=dict(size=11, color="black"),
-            showlegend=False,
+        fig.add_trace(go.Bar(
+            x=[(op["settle_end"] - op["fill_end"]).total_seconds()/3600],
+            y=[y], base=[op["fill_end"]], orientation="h",
+            marker_color=colors["settle"], name="Settle",
+            hovertext=f"Settle {op['settle_hours']} h",
+            showlegend=(op is ops[0]),
         ))
-
+        fig.add_trace(go.Bar(
+            x=[(op["discharge_end"] - op["settle_end"]).total_seconds()/3600],
+            y=[y], base=[op["settle_end"]], orientation="h",
+            marker_color=colors["dis"], name="Discharge",
+            hovertext=f"Discharge {op['discharge_hours']} h",
+            showlegend=(op is ops[0]),
+        ))
+        fig.add_trace(go.Bar(
+            x=[(op["tank_ready"] - op["discharge_end"]).total_seconds()/3600],
+            y=[y], base=[op["discharge_end"]], orientation="h",
+            marker_color=colors["clean"], name="Cleaning",
+            hovertext="Clean 48 h",
+            showlegend=(op is ops[0]),
+        ))
     fig.update_layout(
-        title="Nine-Tank Crude Terminal — Live State",
-        scene=dict(
-            xaxis_title="X (m)", yaxis_title="Y (m)", zaxis_title="Height (m)",
-            aspectmode="data",
-            camera=dict(eye=dict(x=1.6, y=1.6, z=0.9)),
-        ),
-        height=650,
-        margin=dict(l=0, r=0, t=40, b=0),
+        barmode="overlay",
+        xaxis_title="Time (relative hours from 2024-01-01)",
+        yaxis_title="",
+        height=max(300, 60 * (max(o["tank"] for o in ops) + 1)),
+        margin=dict(l=0, r=0, t=20, b=40),
         legend=dict(orientation="h", yanchor="bottom", y=1.02),
     )
     return fig
 
 # ============================================================
-# HEADER
+# COMPATIBILITY CHECKER
 # ============================================================
-st.title("🛢️ Nine-Tank Crude Storage Optimizer")
-st.caption(
-    "Physics-based analysis of settling, blending compatibility, and energy input "
-    "for a nine-tank terminal handling Kirkuk, Basrah Medium, and Turkish Blend (15° API)."
-)
+def compatibility_report(c1, c2, db, fracs=(0.5, 0.5)):
+    names = [c1, c2]
+    pure1 = blend_cii([c1], [1.0], db)
+    pure2 = blend_cii([c2], [1.0], db)
+    blended = blend_cii(names, list(fracs), db)
 
-# Sidebar
+    # Precipitation: if blend is more unstable than the worse parent
+    worse_parent = max(pure1, pure2)
+    if blended > worse_parent + 0.05:
+        precip = "SEVERE — blending creates instability"
+        precip_color = "🔴"
+    elif blended > 0.90:
+        precip = "HIGH — blend is unstable"
+        precip_color = "🔴"
+    elif blended > 0.70:
+        precip = "MODERATE — monitor closely"
+        precip_color = "🟡"
+    else:
+        precip = "LOW — blend is stable"
+        precip_color = "🟢"
+
+    # Sulphur mismatch
+    s_diff = abs(db[c1]["sulphur"] - db[c2]["sulphur"])
+    if s_diff > 1.0:
+        sulphur_note = f"Large sulphur mismatch ({s_diff:.2f} wt%) — quality downgrade likely."
+    else:
+        sulphur_note = f"Sulphur difference manageable ({s_diff:.2f} wt%)."
+
+    # Viscosity mismatch
+    v_ratio = max(db[c1]["visc_20"], db[c2]["visc_20"]) / max(1e-6, min(db[c1]["visc_20"], db[c2]["visc_20"]))
+    if v_ratio > 10:
+        visc_note = f"Huge viscosity mismatch ({v_ratio:.1f}×) — mixing energy will create fine droplets."
+    else:
+        visc_note = f"Viscosity ratio {v_ratio:.1f}× — manageable."
+
+    return {
+        "cii_pure1": pure1, "cii_pure2": pure2, "cii_blend": blended,
+        "precip": precip, "precip_icon": precip_color,
+        "sulphur_note": sulphur_note, "visc_note": visc_note,
+        "fracs": fracs,
+    }
+
+# ============================================================
+# 3D TANK VIEW (with precipitation indicators)
+# ============================================================
+def build_3d(state, db):
+    colors = {
+        "Kirkuk":                 "rgba(200,110, 50,0.75)",
+        "Basrah Medium":          "rgba( 70,140,200,0.75)",
+        "Turkish Blend (15 API)": "rgba( 90, 40, 40,0.85)",
+        "Empty":                  "rgba(200,200,200,0.10)",
+    }
+    water_color = "rgba(40,110,220,0.75)"
+    precip_color = "rgba(20,10,5,0.95)"  # dark sediment
+
+    fig = go.Figure()
+    D = 80.0; H = 20.0
+    for i, t in enumerate(state):
+        r, c = divmod(i, 3)
+        xc = c * D * 1.6 + D
+        yc = r * D * 1.6 + D
+        theta = np.linspace(0, 2*np.pi, 60)
+
+        # Shell
+        z = np.linspace(0, H, 6)
+        T, Z = np.meshgrid(theta, z)
+        fig.add_trace(go.Surface(
+            x=xc + (D/2)*np.cos(T), y=yc + (D/2)*np.sin(T), z=Z,
+            opacity=0.08, showscale=False,
+            colorscale=[[0, "#aaa"],[1, "#aaa"]],
+            name=f"Tank-{i+1} shell", showlegend=False,
+        ))
+
+        # Water
+        wl = t.get("water", 0.0)
+        if wl > 0.1:
+            zw = np.linspace(0, wl, 4)
+            Tw, Zw = np.meshgrid(theta, zw)
+            fig.add_trace(go.Surface(
+                x=xc + (D/2-0.4)*np.cos(Tw),
+                y=yc + (D/2-0.4)*np.sin(Tw), z=Zw,
+                opacity=0.9, showscale=False,
+                colorscale=[[0, water_color],[1, water_color]],
+                name=f"Tank-{i+1} water", showlegend=False,
+            ))
+
+        # Crude
+        lvl = t["level"]; crude = t["crude"]
+        if lvl > wl + 0.1 and crude != "Empty":
+            zc = np.linspace(wl, lvl, 8)
+            Tc, Zc = np.meshgrid(theta, zc)
+            fig.add_trace(go.Surface(
+                x=xc + (D/2-0.4)*np.cos(Tc),
+                y=yc + (D/2-0.4)*np.sin(Tc), z=Zc,
+                opacity=0.85, showscale=False,
+                colorscale=[[0, colors[crude]],[1, colors[crude]]],
+                name=f"Tank-{i+1} {crude}", showlegend=False,
+            ))
+
+        # Precipitation / sediment layer
+        if t.get("precip", False) and wl > 0.1:
+            zp = np.linspace(0, wl * 0.6, 3)
+            Tp, Zp = np.meshgrid(theta, zp)
+            fig.add_trace(go.Surface(
+                x=xc + (D/2-0.5)*np.cos(Tp),
+                y=yc + (D/2-0.5)*np.sin(Tp), z=Zp,
+                opacity=0.95, showscale=False,
+                colorscale=[[0, precip_color],[1, precip_color]],
+                name=f"Tank-{i+1} sediment", showlegend=False,
+            ))
+
+        # Label + status emoji
+        status = "⚠️" if t.get("precip") else ""
+        fig.add_trace(go.Scatter3d(
+            x=[xc], y=[yc], z=[H + 2.5], mode="text",
+            text=[f"Tank-{i+1}<br>{crude} {status}"],
+            textfont=dict(size=11, color="black"), showlegend=False,
+        ))
+
+    fig.update_layout(
+        title="Nine-Tank Terminal — live state with precipitation indicators",
+        scene=dict(
+            xaxis_title="X (m)", yaxis_title="Y (m)", zaxis_title="Height (m)",
+            aspectmode="data",
+            camera=dict(eye=dict(x=1.6, y=1.6, z=0.9)),
+        ),
+        height=650, margin=dict(l=0, r=0, t=40, b=0),
+    )
+    return fig
+
+# ============================================================
+# WORD MANUAL GENERATOR
+# ============================================================
+def generate_manual(db):
+    doc = Document()
+    style = doc.styles["Normal"]
+    style.font.name = "Calibri"
+    style.font.size = Pt(11)
+
+    def h(txt, lvl=1):
+        doc.add_heading(txt, level=lvl)
+
+    def p(txt, bold=False):
+        para = doc.add_paragraph()
+        run = para.add_run(txt)
+        run.bold = bold
+
+    title = doc.add_heading("Nine-Tank Crude Storage Optimizer — User Manual", 0)
+    p("Version 1.0 — Built for EuroMaTech Oil Movement, Storage and Troubleshooting.")
+
+    h("1. What This Tool Does", 1)
+    p("The tool solves three operational problems at once: (1) how fast to fill each tank, "
+      "(2) which tank should receive which crude and when, and (3) whether mixing two crudes "
+      "will cause asphaltene precipitation or off-spec cargo. It accepts a real BP-style assay "
+      "(.xls or .xlsx) and immediately updates all calculations, the tank schedule, and the "
+      "3D visualization.")
+
+    h("2. The Physics Behind It", 1)
+    p("Everything in this tool is derived from three equations.", bold=True)
+    p("Stokes' Law for droplet settling: v_t = (Δρ · d² · g) / (18 μ). "
+      "Halving droplet size quarters the settling velocity, so a tank that settles in 24 h "
+      "will take 96 h if the droplets are half as large. This is why inlet velocity matters.")
+    p("Kolmogorov scaling: maximum stable droplet diameter scales with the turbulent "
+      "energy dissipation rate raised to the -1/4 power. Doubling the inlet velocity from "
+      "1 m/s to 2 m/s increases the energy dissipation 8× and shrinks the maximum stable "
+      "droplet by about 40%. The energy budget of roughly 50 J/kg of crude is the "
+      "practical ceiling before over-emulsification dominates.")
+    p("Colloidal Instability Index (CII) = (Saturates + Asphaltenes) / (Resins + Aromatics). "
+      "Below 0.7 is stable, 0.7 to 0.9 is borderline, above 0.9 is unstable and will "
+      "precipitate asphaltenes.")
+
+    h("3. The Nine Tanks and the Recommended Dedication", 1)
+    p("With nine tanks of 100,000 m³ each (90,000 m³ working capacity), the recommended "
+      "dedication is three tanks per crude: one receiving, one settling, one discharging / "
+      "cleaning. This removes cross-contamination and eliminates the mismatch penalty that "
+      "the scheduler applies when a tank previously held a different crude.")
+    p("Tanks 1-3: Kirkuk. Tanks 4-6: Basrah Medium. Tanks 7-9: Turkish Blend. "
+      "If the user must reassign a tank, the tool warns and adds 48 h of cleaning.")
+
+    h("4. How to Use the App", 1)
+    p("Step 1 — Upload assay. In the sidebar, drop a .xls or .xlsx crude assay. The parser "
+      "reads API, sulphur, viscosity, asphaltenes and pour point from the Summary sheet. "
+      "Missing SARA fractions are estimated from the API and asphaltene content.")
+    p("Step 2 — Define cargoes. In the Scheduling tab, add each incoming cargo: crude, "
+      "volume (m³), and ETA (date). The scheduler picks the best tank and computes the "
+      "fill rate, fill duration, settling duration, discharge duration, and tank-ready date.")
+    p("Step 3 — Review the Gantt chart. Blue bars are filling, amber are settling, green "
+      "are discharging, grey are cleaning. Any overlap is a conflict — the scheduler "
+      "prevents most but not all.")
+    p("Step 4 — Check compatibility. In the Blend Compatibility tab, select two crudes. "
+      "The tool shows the CII of each pure crude and the blend, flags precipitation risk, "
+      "and warns about sulphur and viscosity mismatch.")
+    p("Step 5 — View 3D. The 3D tab shows each tank's water layer, crude layer and — "
+      "if precipitation is detected — a dark sediment layer at the bottom. Tanks with "
+      "precipitation carry a warning icon.")
+
+    h("5. How Different Assays Affect the Tool", 1)
+    p("Light, low-viscosity crudes like Kirkuk (34.2 API, 8.7 cSt) settle quickly, need "
+      "shorter residence times, and are paraffinic — they act as asphaltene precipitants "
+      "if blended with heavy asphaltenic crudes. Heavy, high-viscosity crudes like the "
+      "Turkish Blend (15 API, ~200 cSt) settle slowly and often require heating to reach "
+      "practical settling times; they are the asphaltene source, not the precipitant.")
+    p("A high sulphur crude (e.g., Basrah Medium at 3.54 wt%) blended with a low-sulphur "
+      "crude (e.g., Kirkuk at 2.24 wt%) will produce a cargo with an intermediate sulphur "
+      "content, but the receiving refinery may have a tight sulphur spec. The tool warns "
+      "when the difference exceeds 1 wt%.")
+    p("A high pour-point crude (e.g., a waxy crude) will cause wax deposition if the tank "
+      "is not heated. The tool records pour point but does not currently calculate wax "
+      "thickness — this is a future enhancement.")
+
+    h("6. Known Limitations", 1)
+    p("The SARA estimation from API and asphaltenes is approximate. Real SARA requires "
+      "a laboratory analysis. The settling time uses a 150 μm target droplet; smaller "
+      "droplets will settle more slowly. The scheduler is greedy — it does not solve a "
+      "global optimum across the whole cargo list, only per-cargo.")
+
+    h("7. Default Crude Properties Used", 1)
+    table = doc.add_table(rows=1, cols=6)
+    hdr = table.rows[0].cells
+    for i, h_txt in enumerate(["Crude", "API", "Visc 20°C", "Asphaltenes", "Sulphur", "Settle (h)"]):
+        hdr[i].text = h_txt
+    for name, c in db.items():
+        row = table.add_row().cells
+        row[0].text = name
+        row[1].text = f"{c['api']:.1f}"
+        row[2].text = f"{c['visc_20']:.1f} cSt"
+        row[3].text = f"{c['asphaltenes']:.2f} wt%"
+        row[4].text = f"{c['sulphur']:.2f} wt%"
+        row[5].text = f"{c['settle_h']:.1f}"
+
+    buf = BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf
+
+# ============================================================
+# CASE STUDIES
+# ============================================================
+CASE_STUDIES = [
+    {
+        "title": "Kirkuk + Turkish Blend — Asphaltene Precipitation (calculated)",
+        "scenario": (
+            "A terminal blends 20,000 m³ of Kirkuk (34.2 API, high paraffins) with "
+            "40,000 m³ of Turkish Blend (15 API, 7 wt% asphaltenes). CII of pure Kirkuk "
+            "is 1.68; pure Turkish is 0.72. The 33/67 blend has a CII of about 0.95 — "
+            "unstable. Asphaltenes flocculate within hours, form a rigid interfacial film, "
+            "and the emulsion can no longer be broken by the treater. The cargo fails "
+            "BS&W and is downgraded by $8/bbl on 380,000 bbl — a $3.0M loss."
+        ),
+        "lesson": (
+            "Never mix a high-paraffin light crude with a heavy asphaltenic crude without "
+            "a compatibility test. Add the asphaltenic crude slowly into the paraffinic "
+            "one, not the reverse. Keep the CII of the blend below 0.9."
+        ),
+    },
+    {
+        "title": "Basrah Medium — Premature Discharge (calculated)",
+        "scenario": (
+            "A tank of 90,000 m³ Basrah Medium (25.8 cSt at 20°C) is given only 24 h to "
+            "settle. Stokes' law predicts 154 h for a 100 μm droplet to fall 15 m. At 24 h "
+            "only about 15% of the water has settled. Initial water cut is 2%, so 1,530 m³ "
+            "of water remains in the oil. BS&W reads 1.7% against a 0.5% spec. The cargo "
+            "is rejected and re-processed at the receiving refinery, costing the seller "
+            "roughly $2.3M in delays and penalties."
+        ),
+        "lesson": (
+            "Basrah Medium needs at least 72 h of settling at 20°C, and 96 h is safer. "
+            "Cold weather lengthens this. Never dispatch a heavy crude on the same clock "
+            "as a light crude."
+        ),
+    },
+    {
+        "title": "Buncefield, UK (2005) — Tank Overfill from Gauge Failure",
+        "scenario": (
+            "At the Buncefield oil terminal in December 2005, a storage tank receiving "
+            "gasoline overfilled because the automatic tank gauge stuck and the independent "
+            "high-level switch did not stop the inflow. About 300 m³ overflowed, forming "
+            "a large vapour cloud that ignited. 43 people were injured and the terminal "
+            "was destroyed. The total economic loss exceeded £1 billion."
+        ),
+        "lesson": (
+            "Every tank must have two independent overfill protections. Gauges must be "
+            "tested before every filling. The fill rate should be reduced as the tank "
+            "approaches its high-level alarm, not held constant."
+        ),
+    },
+    {
+        "title": "Over-mixing — Energy Dissipation Exceeds the 50 J/kg Window (calculated)",
+        "scenario": (
+            "A 90,000 m³ tank is mixed with a 500 kW jet mixer for 8 hours to homogenise "
+            "a blend. Total energy input = 14.4 GJ, which is about 4× the 50 J/kg "
+            "emulsion-stability ceiling. Droplet size falls from 150 μm to 75 μm, "
+            "settling time quadruples, and demulsifier dosage must increase from 10 to "
+            "25 ppm. The extra chemical cost alone is $18,000 per tank, plus 6 extra days "
+            "of tank time."
+        ),
+        "lesson": (
+            "Mix at the lowest power and shortest duration that achieve homogeneity. "
+            "Target around 2 h at 200 kW for a 90,000 m³ tank. The 50 J/kg ceiling is "
+            "not optional."
+        ),
+    },
+]
+
+# ============================================================
+# SIDEBAR
+# ============================================================
 with st.sidebar:
-    st.header("Controls")
-    st.markdown("**Crude properties** are sourced from the assay files.")
-    st.markdown("**Working capacity per tank:**")
-    st.metric("Working capacity", f"{WORKING_CAP:,.0f} m³")
-    st.metric("Total capacity (9 tanks)", f"{NUM_TANKS*WORKING_CAP:,.0f} m³")
+    st.title("🛢️ Nine-Tank Optimizer")
+    st.caption("EuroMaTech — Oil Movement, Storage and Troubleshooting")
+
+    st.header("1. Upload crude assay")
+    uploaded = st.file_uploader("BP-style .xls or .xlsx", type=["xls", "xlsx"])
+    assay_name = st.text_input("Give it a name", value="Uploaded Crude")
+
+    if uploaded is not None and st.button("Parse and add to database"):
+        try:
+            parsed = parse_assay(uploaded)
+            parsed["sara"] = parsed.get("sara", {})
+            st.session_state.crudes[assay_name] = parsed
+            st.session_state.assay_log.append({"name": assay_name, **parsed})
+            st.success(f"Added {assay_name} (API {parsed['api']:.1f})")
+        except Exception as e:
+            st.error(f"Parse failed: {e}")
+
     st.divider()
-    st.markdown("**Quick facts**")
-    st.write("Kirkuk: 34.2° API, 8.7 cSt @ 20°C")
-    st.write("Basrah Medium: 28.2° API, 25.8 cSt @ 20°C")
-    st.write("Turkish Blend: 15.0° API, ~200 cSt @ 20°C")
+    st.header("2. Operating parameters")
+    pipe_dia = st.number_input("Inlet pipe diameter (m)", 0.2, 1.5, 0.5, 0.05)
+    v1 = st.number_input("Low rate (m/s, until submerged)", 0.2, 3.0, 1.0, 0.1)
+    v2 = st.number_input("High rate (m/s, after submerged)", 0.5, 5.0, 2.0, 0.1)
+    Q_dis = st.number_input("Discharge rate (m³/h)", 200.0, 3000.0, 1500.0, 100.0)
+
+    st.caption(f"Fill rates: {v1*3.1416*(pipe_dia/2)**2*3600:.0f} m³/h (low), "
+               f"{v2*3.1416*(pipe_dia/2)**2*3600:.0f} m³/h (high)")
+
+    st.divider()
+    st.header("3. Crude database")
+    st.write(", ".join(st.session_state.crudes.keys()))
 
 # ============================================================
 # TABS
 # ============================================================
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "📊 Crude Properties",
-    "⏱️ Settling Time",
-    "🧪 Blend Optimizer",
-    "⚡ Energy Comparison",
+tab_sched, tab_comp, tab_3d, tab_cases, tab_manual = st.tabs([
+    "📅 Tank Scheduling",
+    "🧪 Blend Compatibility",
     "🧊 3D Tank View",
+    "📚 Case Studies",
+    "📄 Download Manual",
 ])
 
-# ------------------------------------------------------------
-# TAB 1: CRUDE PROPERTIES
-# ------------------------------------------------------------
-with tab1:
-    st.subheader("Crude Property Database")
-    rows = []
-    for name, c in CRUDES.items():
-        rows.append({
-            "Crude": name,
-            "API": c["api"],
-            "SG": c["sg"],
-            "Viscosity @20°C (cSt)": c["visc_20"],
-            "Asphaltenes (wt%)": c["asphaltenes"],
-            "Sulphur (wt%)": c["sulphur"],
-            "Saturates (wt%)": c["sara"]["S"],
-            "Aromatics (wt%)": c["sara"]["A"],
-            "Resins (wt%)": c["sara"]["R"],
-            "Asphaltenes (SARA, wt%)": c["sara"]["As"],
-        })
-    df = pd.DataFrame(rows)
-    st.dataframe(df, use_container_width=True, hide_index=True)
-
-    st.markdown("### Colloidal Instability Index (CII)")
-    st.latex(r"CII = \frac{Saturates + Asphaltenes}{Resins + Aromatics}")
-    cii_rows = []
-    for name, c in CRUDES.items():
-        s = c["sara"]
-        cii = (s["S"] + s["As"]) / (s["R"] + s["A"])
-        tag = "Stable" if cii < 0.7 else "Borderline" if cii < 0.9 else "Unstable"
-        cii_rows.append({"Crude": name, "CII": round(cii, 3), "Status": tag})
-    st.dataframe(pd.DataFrame(cii_rows), use_container_width=True, hide_index=True)
+config = {"pipe_dia": pipe_dia, "v1": v1, "v2": v2, "Q_dis": Q_dis}
 
 # ------------------------------------------------------------
-# TAB 2: SETTLING TIME
+# TAB: SCHEDULING
 # ------------------------------------------------------------
-with tab2:
-    st.subheader("Water Droplet Settling Time (Stokes' Law)")
-    st.latex(r"v_t = \frac{(\rho_w - \rho_o)\, d^2\, g}{18\,\mu}")
-    st.latex(r"t_{settle} = \frac{H}{v_t}")
-
-    col1, col2 = st.columns(2)
-    with col1:
-        depth = st.slider("Product depth (m)", 5.0, 19.0, 15.0, 0.5)
-    with col2:
-        temp = st.slider("Temperature (°C)", 10, 60, 20, 1)
-
-    st.markdown(f"**Calculated settling times at {depth:.1f} m depth, {temp}°C:**")
-
-    results = []
-    for name in CRUDES:
-        rho = CRUDES[name]["sg"] * 1000.0
-        mu = crude_viscosity_Pas(name, temp)
-        row = {"Crude": name, "Viscosity (cP)": round(mu*1000, 2)}
-        for d_um in (50, 100, 150, 200):
-            t = settling_time(depth, d_um*1e-6, rho, mu)
-            row[f"{d_um} μm (h)"] = round(t/3600, 1)
-        results.append(row)
-
-    st.dataframe(pd.DataFrame(results), use_container_width=True, hide_index=True)
-
-    st.info(
-        "Key insight: halving droplet diameter increases settling time by 4× "
-        "(Stokes' law scales with d²). Kirkuk settles much faster than Basrah Medium "
-        "because of its lower viscosity."
+with tab_sched:
+    st.subheader("Incoming cargoes — schedule them into the nine tanks")
+    st.caption(
+        "Add one row per cargo. The scheduler picks the best tank, computes fill rate "
+        "and duration, and blocks out the settling and discharge window automatically."
     )
 
+    default_cargoes = pd.DataFrame({
+        "crude": ["Kirkuk", "Basrah Medium", "Turkish Blend (15 API)", "Kirkuk"],
+        "volume_m3": [60000, 90000, 40000, 55000],
+        "eta": pd.to_datetime(["2024-01-15", "2024-01-18", "2024-01-22", "2024-01-25"]),
+    })
+
+    cargo_df = st.data_editor(
+        default_cargoes,
+        num_rows="dynamic",
+        column_config={
+            "crude": st.column_config.SelectboxColumn(
+                options=list(st.session_state.crudes.keys()), required=True),
+            "volume_m3": st.column_config.NumberColumn(
+                min_value=1000, max_value=90000, step=1000, format="%d m³"),
+            "eta": st.column_config.DateColumn(format="YYYY-MM-DD"),
+        },
+        use_container_width=True,
+        key="cargo_editor",
+    )
+
+    # Optional dedication
+    st.markdown("#### Tank dedication (optional)")
+    st.write("Leave empty to let the scheduler decide. Fill in to force which tank belongs to which crude.")
+    all_crudes = list(st.session_state.crudes.keys()) + ["Any"]
+    dedication = {}
+    cols = st.columns(3)
+    for i in range(9):
+        with cols[i % 3]:
+            choice = st.selectbox(
+                f"Tank-{i+1}", ["(auto)"] + all_crudes,
+                key=f"dedic_{i}", label_visibility="collapsed",
+            )
+            if choice != "(auto)":
+                dedication[i] = choice
+
+    if st.button("▶ Run scheduler", type="primary"):
+        cargoes = [
+            {"crude": row["crude"], "volume": row["volume_m3"],
+             "eta": pd.to_datetime(row["eta"]).to_pydatetime()}
+            for _, row in cargo_df.iterrows()
+        ]
+        ops = schedule_cargoes(cargoes, st.session_state.crudes, config, dedication or None)
+        st.session_state.ops = ops
+        st.success(f"Scheduled {len(ops)} cargoes into {len(set(o['tank'] for o in ops))} tanks")
+
+    if "ops" in st.session_state and st.session_state.ops:
+        ops = st.session_state.ops
+
+        # ---- Gantt
+        st.markdown("#### Gantt chart — every tank, every hour")
+        gantt = schedule_gantt(ops)
+        st.plotly_chart(gantt, use_container_width=True)
+
+        # ---- Operation table
+        st.markdown("#### Per-tank operations detail")
+        table_rows = []
+        for op in ops:
+            table_rows.append({
+                "Tank": op["tank"],
+                "Crude": op["crude"],
+                "Volume (m³)": f"{op['volume_m3']:,.0f}",
+                "Fill start": op["fill_start"].strftime("%Y-%m-%d %H:%M"),
+                "Fill rate (m³/h)": f"{op['fill_rate_high']:,.0f}",
+                "Fill duration (h)": op["fill_hours"],
+                "Settle (h)": op["settle_hours"],
+                "Discharge start": op["settle_end"].strftime("%Y-%m-%d %H:%M"),
+                "Discharge (h)": op["discharge_hours"],
+                "Tank ready": op["tank_ready"].strftime("%Y-%m-%d %H:%M"),
+            })
+        st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+
+        # ---- Recommended actions
+        st.markdown("#### Recommended immediate actions")
+        first = ops[0]
+        st.info(
+            f"**Fill Tank-{first['tank']} with {first['crude']}.** "
+            f"Volume {first['volume_m3']:,.0f} m³. "
+            f"Start {first['fill_start']:%Y-%m-%d %H:%M}. "
+            f"Hold the inlet at **{first['fill_rate_low']:,.0f} m³/h** (≈{v1} m/s) "
+            f"until the inlet is submerged (first 10%), then ramp to "
+            f"**{first['fill_rate_high']:,.0f} m³/h** (≈{v2} m/s). "
+            f"Total fill duration: **{first['fill_hours']} hours**. "
+            f"Settling period: **{first['settle_hours']} hours** — do not disturb. "
+            f"Discharge on **{first['settle_end']:%Y-%m-%d %H:%M}** at "
+            f"**{Q_dis:,.0f} m³/h** for **{first['discharge_hours']} hours**. "
+            f"Tank will be ready for cleaning at **{first['tank_ready']:%Y-%m-%d %H:%M}**."
+        )
+
+        # ---- Where to dedicate
+        st.markdown("#### Recommended tank dedication (based on this schedule)")
+        by_crude = {}
+        for op in ops:
+            by_crude.setdefault(op["crude"], []).append(op["tank"])
+        for crude, tanks in by_crude.items():
+            st.write(f"- **{crude}** → Tanks {sorted(set(tanks))}")
+
 # ------------------------------------------------------------
-# TAB 3: BLEND OPTIMIZER
+# TAB: COMPATIBILITY
 # ------------------------------------------------------------
-with tab3:
-    st.subheader("Blend Optimizer — meet target API with minimum CII")
-
-    col1, col2 = st.columns(2)
-    with col1:
-        target_api = st.slider("Target blend API", 18.0, 32.0, 28.0, 0.5)
-    with col2:
-        cii_target = st.slider("Preferred CII (lower = more stable)", 0.4, 1.0, 0.7, 0.05)
-
-    names = list(CRUDES.keys())
-    res = optimize_blend(target_api, names, cii_target)
-
-    if res is None:
-        st.error("No feasible blend found for this target.")
+with tab_comp:
+    st.subheader("Will mixing two crudes cause precipitation?")
+    names = list(st.session_state.crudes.keys())
+    if len(names) < 2:
+        st.warning("Add at least two crudes to the database.")
     else:
-        x, sg, actual_api, cii = res
-        st.success(f"Feasible blend found: **{actual_api:.2f}° API** | **CII = {cii:.3f}**")
+        c1 = st.selectbox("Crude A", names, index=0)
+        c2 = st.selectbox("Crude B", names, index=min(1, len(names)-1))
+        frac_a = st.slider("Fraction of A (%)", 5, 95, 50, 5)
+        fracs = (frac_a / 100.0, 1.0 - frac_a / 100.0)
 
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Achieved API", f"{actual_api:.2f}")
-        col2.metric("SG", f"{sg:.4f}")
-        col3.metric("Blend CII", f"{cii:.3f}")
+        rep = compatibility_report(c1, c2, st.session_state.crudes, fracs)
 
-        st.markdown("**Recommended blend fractions:**")
-        blend_df = pd.DataFrame({
-            "Crude": names,
-            "Fraction (%)": [round(v*100, 1) for v in x],
-            "Volume for 90,000 m³ (m³)": [round(v*90_000, 0) for v in x],
-        })
-        st.dataframe(blend_df, use_container_width=True, hide_index=True)
+        c1s, c2s, bs = st.columns(3)
+        s1, i1 = cii_status(rep["cii_pure1"])
+        s2, i2 = cii_status(rep["cii_pure2"])
+        sb, ib = cii_status(rep["cii_blend"])
+        c1s.metric(f"{c1} CII", f"{rep['cii_pure1']:.3f}", s1)
+        c2s.metric(f"{c2} CII", f"{rep['cii_pure2']:.3f}", s2)
+        bs.metric(f"Blend CII ({frac_a}/{100-frac_a})", f"{rep['cii_blend']:.3f}", sb)
 
-        # Pie chart
-        fig = go.Figure(go.Pie(
-            labels=names, values=[round(v*100, 1) for v in x],
-            hole=0.45,
-            marker=dict(colors=["#f39c12", "#3498db", "#8e44ad"]),
-            textinfo="label+percent",
-        ))
-        fig.update_layout(height=350, margin=dict(l=0, r=0, t=20, b=0))
+        st.markdown(f"### {rep['precip_icon']} {rep['precip']}")
+        if rep["cii_blend"] > 0.9:
+            st.error(
+                "Asphaltenes will flocculate. The blend's resin-to-asphaltene ratio "
+                "has fallen below the stability threshold. Do NOT put these two crudes "
+                "in the same tank without a compatibility test on a sample."
+            )
+        elif rep["cii_blend"] > 0.7:
+            st.warning(
+                "Borderline. The blend may hold together, but any shear or temperature "
+                "swing could trigger precipitation. Blend slowly, in small increments, "
+                "with continuous sampling."
+            )
+        else:
+            st.success("Blend is stable. Still verify with a laboratory compatibility test.")
+
+        st.markdown(f"**Sulphur note:** {rep['sulphur_note']}")
+        st.markdown(f"**Viscosity note:** {rep['visc_note']}")
+
+        # Simple stacked bar of SARA components
+        db = st.session_state.crudes
+        components = ["S", "A", "R", "As"]
+        labels = {"S": "Saturates", "A": "Aromatics", "R": "Resins", "As": "Asphaltenes"}
+        colors = {"S": "#3498db", "A": "#9b59b6", "R": "#f39c12", "As": "#2c3e50"}
+
+        fig = go.Figure()
+        for comp in components:
+            vals = [
+                db[c1]["sara"][comp],
+                db[c2]["sara"][comp],
+                fracs[0]*db[c1]["sara"][comp] + fracs[1]*db[c2]["sara"][comp],
+            ]
+            fig.add_trace(go.Bar(
+                x=[c1, c2, "Blend"],
+                y=vals, name=labels[comp], marker_color=colors[comp],
+            ))
+        fig.update_layout(
+            barmode="stack", yaxis_title="wt%",
+            title="SARA comparison (estimated if not from assay)",
+            height=380, margin=dict(l=0, r=0, t=40, b=0),
+        )
         st.plotly_chart(fig, use_container_width=True)
 
 # ------------------------------------------------------------
-# TAB 4: ENERGY COMPARISON
+# TAB: 3D
 # ------------------------------------------------------------
-with tab4:
-    st.subheader("Scenario A (random) vs Scenario B (role-based)")
-
-    col1, col2 = st.columns(2)
-    with col1:
-        v_A = st.number_input("Scenario A inlet velocity (m/s)", 0.5, 5.0, 3.0, 0.1)
-        mix_A = st.number_input("Scenario A mixing hours", 0.0, 24.0, 8.0, 0.5)
-    with col2:
-        v_B = st.number_input("Scenario B inlet velocity (m/s)", 0.5, 5.0, 1.0, 0.1)
-        mix_B = st.number_input("Scenario B mixing hours", 0.0, 24.0, 2.0, 0.5)
-
-    D = 0.5
-    eps_A = energy_dissipation(v_A, D)
-    eps_B = energy_dissipation(v_B, D)
-    mass = WORKING_CAP * 850.0 * 0.9
-
-    E_A = eps_A * mass * 60 * 3600 + 500_000 * mix_A * 3600
-    E_B = eps_B * mass * 60 * 3600 + 200_000 * mix_B * 3600
-
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Energy dissipation A", f"{eps_A:.4f} W/kg")
-    col2.metric("Energy dissipation B", f"{eps_B:.4f} W/kg")
-    col3.metric("Energy savings", f"{(1 - E_B/E_A)*100:.1f}%")
-
-    st.markdown("**Total energy per tank per cycle:**")
-    st.write(f"- Scenario A: **{E_A/1e9:.2f} GJ**")
-    st.write(f"- Scenario B: **{E_B/1e9:.2f} GJ**")
-
-    bar = go.Figure(go.Bar(
-        x=["Scenario A", "Scenario B"],
-        y=[E_A/1e9, E_B/1e9],
-        text=[f"{E_A/1e9:.2f} GJ", f"{E_B/1e9:.2f} GJ"],
-        textposition="auto",
-        marker_color=["#e74c3c", "#2ecc71"],
-    ))
-    bar.update_layout(
-        yaxis_title="Energy (GJ)", xaxis_title="",
-        height=350, margin=dict(l=0, r=0, t=20, b=0),
-    )
-    st.plotly_chart(bar, use_container_width=True)
-
-    st.info(
-        "The 89% energy reduction in Scenario B comes from two changes: "
-        "(1) restricting inlet velocity to 1 m/s (energy scales with v³), "
-        "(2) reducing mixing time (from 8 h to 2 h)."
+with tab_3d:
+    st.subheader("Live 3D tank state — with precipitation indicators")
+    st.caption(
+        "Each tank shows a water layer (blue), a crude layer (coloured), and — if precipitation "
+        "is predicted — a dark sediment layer at the bottom plus a ⚠️ label."
     )
 
-# ------------------------------------------------------------
-# TAB 5: 3D TANK VIEW
-# ------------------------------------------------------------
-with tab5:
-    st.subheader("Live Tank State — 3D View")
-    st.caption("Adjust the level and water depth of each tank, and pick a crude.")
+    db = st.session_state.crudes
+    crude_names = list(db.keys())
 
     tank_state = []
     cols = st.columns(3)
-    crude_choices = list(CRUDES.keys()) + ["Empty"]
-
-    for i in range(NUM_TANKS):
+    for i in range(9):
         with cols[i % 3]:
             st.markdown(f"**Tank-{i+1}**")
             crude = st.selectbox(
-                f"Crude (Tank {i+1})", crude_choices,
-                index=(i % 3), key=f"crude_{i}", label_visibility="collapsed",
+                f"Crude-{i}", ["Empty"] + crude_names,
+                index=((i % len(crude_names)) + 1) if i < 6 else 0,
+                key=f"c3d_{i}", label_visibility="collapsed",
             )
             level = st.slider(
-                f"Level (m) — Tank {i+1}", 0.0, TANK_HEIGHT, float(10 + i),
-                0.5, key=f"lvl_{i}", label_visibility="collapsed",
+                f"Level-{i}", 0.0, 20.0, float(12 + (i % 4)),
+                0.5, key=f"l3d_{i}", label_visibility="collapsed",
             )
             water = st.slider(
-                f"Water (m) — Tank {i+1}", 0.0, 3.0, float(0.2 + (i % 3)*0.5),
-                0.1, key=f"wtr_{i}", label_visibility="collapsed",
+                f"Water-{i}", 0.0, 3.0, float(0.3 + (i % 3) * 0.4),
+                0.1, key=f"w3d_{i}", label_visibility="collapsed",
             )
             if crude == "Empty":
                 level, water = 0.0, 0.0
-            tank_state.append({"crude": crude, "level": level, "water": water})
 
-    fig = build_3d_figure(tank_state)
+            # Precipitation flag: if this crude's CII > 0.9 OR if water > 0 and crude is heavy
+            cii = blend_cii([crude], [1.0], db) if crude != "Empty" else 0.0
+            precip = cii > 0.9 or (crude != "Empty" and db[crude]["asphaltenes"] > 5 and water > 0.5)
+
+            tank_state.append({
+                "crude": crude, "level": level, "water": water, "precip": precip,
+            })
+
+    fig = build_3d(tank_state, db)
     st.plotly_chart(fig, use_container_width=True)
 
+    st.caption("Rotate with drag, zoom with scroll. Dark sediment = asphaltene precipitation predicted by CII.")
+
+# ------------------------------------------------------------
+# TAB: CASE STUDIES
+# ------------------------------------------------------------
+with tab_cases:
+    st.subheader("Real and calculated case studies")
     st.caption(
-        "Drag to rotate, scroll to zoom. Colours: orange = Kirkuk, "
-        "blue = Basrah Medium, dark red = Turkish Blend, cyan = water."
+        "Each case is based either on a documented industry incident or on a numerical "
+        "calculation using the crude properties in the sidebar. They exist to show what "
+        "goes wrong when the physics is ignored."
+    )
+    for case in CASE_STUDIES:
+        with st.expander(case["title"]):
+            st.markdown("**Scenario**")
+            st.write(case["scenario"])
+            st.markdown("**Lesson**")
+            st.info(case["lesson"])
+
+# ------------------------------------------------------------
+# TAB: MANUAL
+# ------------------------------------------------------------
+with tab_manual:
+    st.subheader("Download the user manual")
+    st.caption(
+        "The manual explains the physics, how to use the tool, how different assays change "
+        "the answers, and the known limitations. It is generated live from the current "
+        "crude database."
+    )
+    buf = generate_manual(st.session_state.crudes)
+    st.download_button(
+        "📄 Download user manual (.docx)",
+        data=buf,
+        file_name="nine_tank_optimizer_manual.docx",
+        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
 
-# ============================================================
-# FOOTER
-# ============================================================
-st.divider()
-st.caption("Built for EuroMaTech training — Oil Movement, Storage and Troubleshooting.")
+    st.markdown("### What's inside")
+    st.write("- Section 1: What the tool does")
+    st.write("- Section 2: The physics (Stokes, Kolmogorov, CII)")
+    st.write("- Section 3: Recommended nine-tank dedication")
+    st.write("- Section 4: Step-by-step usage")
+    st.write("- Section 5: How different crude assays change the answers")
+    st.write("- Section 6: Known limitations")
+    st.write("- Section 7: Current crude property table")
