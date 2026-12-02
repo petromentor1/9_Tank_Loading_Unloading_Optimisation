@@ -406,6 +406,32 @@ def simulate(
 
     shipments = _normalise_arrivals(arrivals, db)
     tanks = [_new_tank(i + 1) for i in range(n_tanks)]
+    # Seed a realistic campaign opening position: eight tanks hold already-settled
+    # opening crude stock and one fungible tank is available as the active blend /
+    # swing vessel. This avoids a fictitious all-empty cold start. The opening
+    # inventory is explicitly an operator assumption, not newly received cargo.
+    opening_fraction = float(config.get("opening_inventory_fraction", 0.70))
+    if not 0.0 <= opening_fraction <= 0.95:
+        raise ValueError("Opening inventory fraction must be between 0 and 0.95.")
+    if bool(config.get("seed_opening_inventory", True)) and opening_fraction > EPS:
+        crude_order = list(composition.keys())
+        available_slots = max(0, n_tanks - 1)  # one working swing/blend vessel
+        if available_slots < len(crude_order):
+            raise ValueError("There must be at least one opening-stock tank per recipe crude plus one swing/blend tank.")
+        slot_crudes = list(crude_order)
+        dominant = max(composition, key=composition.get)
+        slot_crudes.extend([dominant] * (available_slots - len(slot_crudes)))
+        for tank, crude_name in zip(tanks, slot_crudes):
+            tank.update({
+                "status": "ready",
+                "volume": working_cap * opening_fraction,
+                "crude": crude_name,
+                "timer_h": 0.0,
+                "settle_required_h": 0.0,
+                "ready_since_h": 0.0,
+                "shipment_id": "OPENING STOCK — ASSUMED SETTLED",
+            })
+    rate_m3_day = rate_m3_day
     rate_m3_h = rate_m3_day / 24.0
     buffer_capacity = buffer_capacity_h * rate_m3_h
     refinery_buffer = min(buffer_capacity, max(0.0, initial_buffer_h * rate_m3_h))
@@ -488,7 +514,11 @@ def simulate(
             while shipment["remaining_to_allocate"] > EPS:
                 empty_tanks = [tk for tk in tanks if tk["status"] == "empty"]
                 missing_crudes = projected_missing_crudes(t_h)
-                reserve_count = (1 + len(missing_crudes)) if bool(config.get("reserve_empty_for_blend", True)) else 0
+                # Reserve one fungible vessel for blending / swing duty only.
+                # Do not reserve one empty tank per missing crude: that old rule
+                # stranded too much capacity and starved receipt scheduling.
+                blend_vessel_active = any(tk["status"] in ("blending", "discharging") for tk in tanks)
+                reserve_count = (0 if blend_vessel_active else 1) if bool(config.get("reserve_empty_for_blend", True)) else 0
                 allocatable = empty_tanks[: max(0, len(empty_tanks) - reserve_count)]
                 reserve_for_blend_or_recipe = reserve_count > 0 and len(empty_tanks) <= reserve_count
                 if not allocatable:
@@ -497,7 +527,7 @@ def simulate(
                             reserve_reason = ", ".join(missing_crudes) if missing_crudes else "blend vessel"
                             add_alert(
                                 t_h, "warning", "arrival_queued_for_blend_capacity",
-                                f"{shipment['id']} ({shipment['crude']}) is queued while empty tank capacity is reserved for the blend vessel / missing recipe crude(s): {reserve_reason}. "
+                                f"{shipment['id']} ({shipment['crude']}) is queued while the final available vessel is reserved for the blend / swing role. "
                                 f"{shipment['remaining_to_allocate']:,.0f} m³ remains unallocated; cargo is not discarded.",
                                 key=f"arrival_reserved_{shipment['id']}",
                             )
@@ -954,28 +984,34 @@ def read_number(value: Any) -> Optional[float]:
 
 
 def parse_assay(uploaded_file) -> Dict[str, Any]:
-    """Read a BP-style Excel assay and use laboratory SARA when it is present.
+    """Read a CSV or BP-style Excel assay and use laboratory SARA when it is present.
 
     If the workbook does not contain all four SARA components, the app creates
     a clearly labelled approximate SARA estimate from API and asphaltenes.
     """
     name = uploaded_file.name.lower()
-    if name.endswith(".xlsx"):
-        engine = "openpyxl"
-    elif name.endswith(".xls"):
-        engine = "xlrd"
+    if name.endswith(".csv"):
+        try:
+            uploaded_file.seek(0)
+            workbook = {"Summary": pd.read_csv(uploaded_file, header=None)}
+        except Exception as exc:
+            raise RuntimeError(f"Could not open the assay CSV: {exc}") from exc
     else:
-        raise ValueError("Please upload an .xls or .xlsx assay workbook.")
-
-    try:
-        uploaded_file.seek(0)
-        workbook = pd.read_excel(uploaded_file, sheet_name=None, header=None, engine=engine)
-    except ImportError as exc:
-        if engine == "xlrd":
-            raise RuntimeError("Reading .xls files requires xlrd. Install it with: pip install xlrd>=2.0.1") from exc
-        raise RuntimeError(f"Could not read the assay workbook: {exc}") from exc
-    except Exception as exc:
-        raise RuntimeError(f"Could not open assay workbook: {exc}") from exc
+        if name.endswith(".xlsx"):
+            engine = "openpyxl"
+        elif name.endswith(".xls"):
+            engine = "xlrd"
+        else:
+            raise ValueError("Please upload a .csv, .xls or .xlsx assay file.")
+        try:
+            uploaded_file.seek(0)
+            workbook = pd.read_excel(uploaded_file, sheet_name=None, header=None, engine=engine)
+        except ImportError as exc:
+            if engine == "xlrd":
+                raise RuntimeError("Reading .xls files requires xlrd. Install it with: pip install xlrd>=2.0.1") from exc
+            raise RuntimeError(f"Could not read the assay workbook: {exc}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"Could not open assay workbook: {exc}") from exc
 
     if not workbook:
         raise ValueError("The workbook contains no readable worksheets.")
@@ -1108,15 +1144,16 @@ def gantt_figure(events, n_tanks=9):
     seen = set()
     for bar in bars:
         status = bar["status"]
+        display_status = "Available / swing" if status == "empty" else status.title()
         fig.add_trace(go.Bar(
             x=[bar["end"] - bar["start"]],
             y=[f"Tank {bar['tank']:02d}"],
             base=[bar["start"]],
             orientation="h",
             marker_color=STATUS_COLORS.get(status, "#bdc3c7"),
-            name=status.title(),
+            name=display_status,
             showlegend=status not in seen,
-            hovertemplate=(f"Tank {bar['tank']}<br>{status.title()}<br>"
+            hovertemplate=(f"Tank {bar['tank']}<br>{display_status}<br>"
                            f"Duration: {bar['end'] - bar['start']:.1f} h<extra></extra>"),
         ))
         seen.add(status)
@@ -1217,7 +1254,8 @@ def tank_3d_figure(snapshot, working_cap_m3: float, water_bottom_pct: float = 0.
         cii = tank.get("cii")
         cii_text = f"<br>CII {cii:.2f}" if cii is not None else ""
         crude_text = "Blend" if is_blend else (crude or "No crude")
-        label = f"Tank {tank['tank']}<br>{status.title()}<br>{crude_text}<br>{volume:,.0f} m³{cii_text}"
+        display_status = "Available / swing" if status == "empty" else status.title()
+        label = f"Tank {tank['tank']}<br>{display_status}<br>{crude_text}<br>{volume:,.0f} m³{cii_text}"
         fig.add_trace(go.Scatter3d(
             x=[x0], y=[y0], z=[height + 2.5],
             mode="text", text=[label],
@@ -1379,7 +1417,7 @@ st.sidebar.title("🛢️ Tank Farm Scheduler")
 st.sidebar.caption("Refinery demand → dynamic tank roles → blend → refinery feed")
 
 with st.sidebar.expander("Crude database and assay", expanded=False):
-    upload = st.file_uploader("Upload crude assay (.xlsx / .xls)", type=["xlsx", "xls"], key="assay_uploader")
+    upload = st.file_uploader("Upload crude assay (.csv / .xlsx / .xls)", type=["xlsx", "xls", "csv"], key="assay_uploader")
     new_crude_name = st.text_input("Crude name", value="Uploaded Crude", key="assay_crude_name")
     if upload is not None and st.button("Parse and add crude", key="parse_assay_button"):
         try:
@@ -1435,8 +1473,8 @@ st.sidebar.divider()
 st.sidebar.subheader("Tank and process settings")
 working_cap = st.sidebar.number_input("Working capacity per tank (m³)", 1000, 150000, 90000, 1000)
 fill_rate = st.sidebar.number_input("Receiving rate per active tank (m³/h)", 100, 10000, 1800, 100)
-blend_rate = st.sidebar.number_input("Aggregate blend draw rate (m³/h)", 100, 10000, 1200, 100)
-discharge_rate = st.sidebar.number_input("Discharge rate per tank (m³/h)", 100, 10000, 2200, 100)
+blend_rate = st.sidebar.number_input("Aggregate blend draw rate (m³/h)", 100, 10000, 5000, 100)
+discharge_rate = st.sidebar.number_input("Discharge rate per tank (m³/h)", 100, 10000, 5000, 100)
 clean_h = st.sidebar.number_input("Cleaning duration (h)", 0, 240, 48, 6)
 
 st.sidebar.subheader("Settling model — Stokes' law")
@@ -1445,13 +1483,17 @@ droplet_um = st.sidebar.number_input("Water droplet diameter (µm)", 20.0, 2000.
 water_density = st.sidebar.number_input("Water density (kg/m³)", 950.0, 1200.0, 1000.0, 1.0)
 settling_rounding = st.sidebar.number_input("Conservative dwell rounding interval (h)", 1.0, 24.0, 6.0, 1.0)
 
+st.sidebar.subheader("Campaign opening inventory")
+seed_opening_stock = st.sidebar.checkbox("Start with settled opening inventory in 8 tanks", value=True, help="Models an existing operating tank farm rather than an artificial all-empty start. One interchangeable tank remains available for blending / swing duty.")
+opening_fill_pct = st.sidebar.slider("Opening tank fill fraction (%)", 10, 95, 70, 5)
+
 st.sidebar.subheader("Blend mixing")
 mixer_power = st.sidebar.number_input("Mixer power (kW)", 0.0, 5000.0, 200.0, 25.0)
 mixer_duration = st.sidebar.number_input("Mixing duration after charging (h)", 0.0, 48.0, 2.0, 0.5)
 energy_ceiling = st.sidebar.number_input("Mixing energy ceiling (J/kg)", 1.0, 500.0, 50.0, 1.0)
 block_unstable = st.sidebar.checkbox("Block blends at / above CII instability threshold", value=True)
 block_energy = st.sidebar.checkbox("Block blends above mixing-energy ceiling", value=True)
-reserve_empty = st.sidebar.checkbox("Reserve tank slots for missing recipe crudes and a blend vessel", value=True)
+reserve_empty = st.sidebar.checkbox("Reserve one tank for blending when no blend vessel is active", value=True)
 
 st.sidebar.subheader("Refinery buffer and simulation")
 buffer_capacity_h = st.sidebar.number_input("Refinery buffer capacity (hours of feed)", 1.0, 72.0, 24.0, 1.0)
@@ -1460,9 +1502,36 @@ initial_buffer_h = st.sidebar.number_input("Opening refinery buffer (hours of fe
 step_hours = st.selectbox("Simulation time step", options=[1, 2, 3, 6, 12], index=0)
 water_bottom_pct = st.sidebar.number_input("Illustrative water-bottom layer (%)", 0.0, 5.0, 0.5, 0.1)
 
+st.sidebar.subheader("Economic screening assumptions")
+cdu_margin_gbp_m3 = st.sidebar.number_input("Lost CDU contribution margin (£/m³)", 0.0, 1000.0, 25.0, 1.0)
+electricity_gbp_kwh = st.sidebar.number_input("Electricity tariff (£/kWh)", 0.0, 5.0, 0.18, 0.01, format="%.2f")
+inventory_value_gbp_m3 = st.sidebar.number_input("Average crude inventory value (£/m³)", 0.0, 5000.0, 450.0, 10.0)
+inventory_carry_rate_pct = st.sidebar.number_input("Annual inventory carrying rate (%)", 0.0, 50.0, 8.0, 0.5)
+
+# Scenario switchboard: the selected operating practice changes the live run.
+scenario_options = {
+    "01 — Balanced campaign (reference / best practice)": "balanced",
+    "02 — Cargo bunching (all arrivals at once)": "bunched",
+    "03 — Slow receipt (berth / pump constraint)": "slow_receipt",
+    "04 — Weak refinery buffer (starvation exposure)": "low_buffer",
+    "05 — Over-mixing (high power and long duration)": "overmix",
+    "06 — Unstable blend allowed through (CII risk)": "unstable_permitted",
+    "07 — Excessively high blend rate (hydraulic stress)": "high_blend_rate",
+    "08 — Restricted discharge (CDU feed bottleneck)": "slow_discharge",
+    "09 — Conservative settling (longer dwell / inventory tie-up)": "long_settling",
+    "10 — Aggressive buffer drawdown (late batch trigger)": "late_trigger",
+}
+st.sidebar.divider()
+st.sidebar.subheader("Operating case switchboard")
+selected_scenario_label = st.sidebar.selectbox("Run operating scenario", list(scenario_options.keys()), index=0)
+selected_scenario = scenario_options[selected_scenario_label]
+st.sidebar.caption("The selected case modifies the live schedule inputs. Assay-derived properties remain active; alerts and dashboard KPIs update from the resulting run.")
+
 config = {
     "n_tanks": 9,
     "working_cap_m3": float(working_cap),
+    "seed_opening_inventory": bool(seed_opening_stock),
+    "opening_inventory_fraction": float(opening_fill_pct) / 100.0,
     "fill_rate_m3_h": float(fill_rate),
     "blend_rate_m3_h": float(blend_rate),
     "discharge_rate_m3_h": float(discharge_rate),
@@ -1483,6 +1552,28 @@ config = {
     "initial_refinery_buffer_h": float(initial_buffer_h),
     "step_hours": float(step_hours),
 }
+
+# Apply selected case to the actual simulation inputs (not just explanatory text).
+scenario_arrival_eta_shift = None
+if selected_scenario == "slow_receipt":
+    config["fill_rate_m3_h"] = max(100.0, float(config["fill_rate_m3_h"]) * 0.30)
+elif selected_scenario == "low_buffer":
+    config["refinery_buffer_capacity_h"] = 3.0
+    config["refinery_buffer_target_h"] = 2.0
+    config["initial_refinery_buffer_h"] = 0.0
+elif selected_scenario == "overmix":
+    config["mixing_power_kw"] = 500.0
+    config["mixing_duration_h"] = 8.0
+elif selected_scenario == "unstable_permitted":
+    config["block_unstable_blends"] = False
+elif selected_scenario == "high_blend_rate":
+    config["blend_rate_m3_h"] = min(10000.0, float(config["blend_rate_m3_h"]) * 3.0)
+elif selected_scenario == "slow_discharge":
+    config["discharge_rate_m3_h"] = max(100.0, float(config["discharge_rate_m3_h"]) * 0.20)
+elif selected_scenario == "long_settling":
+    config["settling_rounding_h"] = max(24.0, float(config["settling_rounding_h"]))
+elif selected_scenario == "late_trigger":
+    config["refinery_buffer_target_h"] = max(0.5, float(config["refinery_buffer_target_h"]) * 0.15)
 
 # -----------------------------------------------------------------------------
 # TABS
@@ -1660,6 +1751,13 @@ try:
                 "volume_m3": float(row["volume_m3"]),
                 "eta_day": float(row["eta_day"]),
             })
+    if selected_scenario == "bunched":
+        for item in cleaned_arrivals:
+            item["eta_day"] = 0.0
+    elif selected_scenario == "balanced":
+        # Keep the nominated ETAs as entered: this is the operator-reviewed baseline.
+        pass
+
     simulation_result = simulate(
         cleaned_arrivals,
         st.session_state.demand,
@@ -1674,6 +1772,7 @@ except Exception as exc:
 # --- SCHEDULE TAB
 with tab_schedule:
     st.subheader("Dynamic tank schedule")
+    st.caption(f"Active operating case: {selected_scenario_label}")
     if simulation_error:
         st.error(f"Scheduler could not run: {simulation_error}")
     elif simulation_result:
@@ -1683,7 +1782,33 @@ with tab_schedule:
         k2.metric("Feed shortfall", f"{metrics['shortfall_m3']:,.0f} m³")
         k3.metric("Batches mixed", f"{metrics['batches_charged_and_mixed']}", f"{metrics['batches_started']} started")
         k4.metric("Alerts", f"{len(simulation_result['alerts'])}")
+        final_vol = sum(float(t.get("volume", 0.0)) for t in simulation_result["final_snapshot"])
+        total_working = 9.0 * float(working_cap)
+        st.metric("Ending tank inventory utilisation", f"{100.0 * final_vol / total_working:.1f}%", f"{final_vol:,.0f} m³ of {total_working:,.0f} m³ working capacity")
+        st.caption("Opening stock is seeded as already-settled crude in eight interchangeable tanks; one tank is available as the active blend/swing vessel. This is an explicit starting-inventory assumption. The economic KPI is productive tank-hours and inventory turnover, not forcing every vessel to remain full at every instant.")
         st.plotly_chart(gantt_figure(simulation_result["events"], 9), use_container_width=True)
+
+        # Transparent economic screening: user-supplied assumptions, not quoted market values.
+        horizon_days_econ = float(metrics["horizon_days"])
+        shortfall_value = float(metrics["shortfall_m3"]) * float(cdu_margin_gbp_m3)
+        total_mix_kwh = sum(float(b.get("mass_kg", 0.0)) * float(b.get("mixing_energy_j_kg", 0.0)) / 3_600_000.0 for b in simulation_result["batches"])
+        mixing_cost = total_mix_kwh * float(electricity_gbp_kwh)
+        ev = pd.DataFrame(simulation_result["events"])
+        if not ev.empty:
+            inv_by_time = ev.groupby("t")["volume"].sum()
+            average_inventory = float(inv_by_time.mean())
+        else:
+            average_inventory = 0.0
+        inventory_carry_cost = average_inventory * float(inventory_value_gbp_m3) * (float(inventory_carry_rate_pct) / 100.0) * horizon_days_econ / 365.0
+        st.markdown("**Economic screening — editable user assumptions**")
+        econ = pd.DataFrame([
+            {"Measure": "Lost CDU contribution (screening)", "Calculated value": shortfall_value, "Basis": f"{metrics['shortfall_m3']:,.0f} m³ shortfall × £{cdu_margin_gbp_m3:,.2f}/m³"},
+            {"Measure": "Mixer electricity cost (screening)", "Calculated value": mixing_cost, "Basis": f"{total_mix_kwh:,.0f} kWh × £{electricity_gbp_kwh:.2f}/kWh"},
+            {"Measure": "Inventory carrying cost (screening)", "Calculated value": inventory_carry_cost, "Basis": f"{average_inventory:,.0f} m³ average inventory × £{inventory_value_gbp_m3:,.0f}/m³ × {inventory_carry_rate_pct:.1f}%/yr × {horizon_days_econ:.1f}/365"},
+        ])
+        econ["Calculated value"] = econ["Calculated value"].map(lambda v: f"£{v:,.0f}")
+        st.dataframe(econ, hide_index=True, use_container_width=True)
+        st.caption("Economic values are screening estimates from the rates entered in the sidebar. They exclude demurrage, quality downgrade, tank maintenance, heating, pumping, losses, tax and working-capital timing unless separately modelled.")
 
         st.markdown("**Alert register**")
         if simulation_result["alerts"]:
@@ -1757,16 +1882,17 @@ with tab_3d:
     st.subheader("Tank farm — 3D operating snapshot")
     if simulation_result:
         days = float(planning_horizon)
-        selected_day = st.slider("Snapshot day", min_value=0.0, max_value=days, value=days, step=1.0)
-        target_h = selected_day * 24.0
+        max_h = days * 24.0
+        selected_hour = st.slider("Simulation time (hours from start)", min_value=0.0, max_value=float(max_h), value=float(max_h), step=float(max(1, step_hours)))
+        target_h = selected_hour
         event_times = [e["t"] for e in simulation_result["events"] if e["t"] <= target_h + 1e-9]
         selected_time = max(event_times) if event_times else 0.0
         selected_events = [e for e in simulation_result["events"] if abs(e["t"] - selected_time) < 1e-9]
         selected_events = sorted(selected_events, key=lambda e: e["tank"])
         st.plotly_chart(tank_3d_figure(selected_events, float(working_cap), water_bottom_pct=float(water_bottom_pct)), use_container_width=True)
-        st.caption(f"Snapshot at Day {selected_time / 24.0:.2f}. Water-bottom band is a configurable visual assumption ({water_bottom_pct:.1f}% here), not measured BS&W. Dark sediment band indicates CII risk only; it does not predict sediment volume.")
+        st.caption(f"Snapshot at Day {selected_time / 24.0:.2f} (Hour {selected_time:.1f}). Water-bottom band is a configurable visual assumption ({water_bottom_pct:.1f}% here), not measured BS&W. Dark sediment band indicates CII risk only; it does not predict sediment volume.")
         st.dataframe(pd.DataFrame([
-            {"Tank": f"Tank {e['tank']}", "Role": e["status"].title(), "Crude / material": "Blend" if e.get("composition") else (e.get("crude") or "—"), "Volume (m³)": e["volume"], "CII": e.get("cii")}
+            {"Tank": f"Tank {e['tank']}", "Role": "Available / swing" if e["status"] == "empty" else e["status"].title(), "Crude / material": "Blend" if e.get("composition") else (e.get("crude") or "—"), "Volume (m³)": e["volume"], "CII": e.get("cii")}
             for e in selected_events
         ]), hide_index=True, use_container_width=True)
     else:
@@ -1774,51 +1900,39 @@ with tab_3d:
 
 # --- CALCULATED CASE STUDIES
 with tab_cases:
-    st.subheader("Operational case studies — calculated from the active assay and schedule")
+    st.subheader("Ten operating cases — calculated against the active assay database")
+    st.write("Each case is a reproducible operating experiment. The active scenario switchboard changes the actual schedule; the table below explains the practice and the expected diagnostic response. Use the same assay and arrival plan when comparing cases.")
+    cases = [
+        ("01 — Balanced campaign", "OPTIMUM", "Stagger cargo ETAs, maintain a working refinery buffer, respect Stokes dwell, blend to the nominated recipe, and keep a swing/blend vessel available.", "High service level; low queued cargo; no premature draw; CII and energy checks passed."),
+        ("02 — Cargo bunching", "TERRIBLE", "Nominate all cargoes for the same arrival time, overwhelming available receiving slots.", "Arrival queue / no-capacity alerts; delayed crude readiness; potential refinery shortfall."),
+        ("03 — Slow receipt", "SUB-OPTIMUM", "Reduce active receipt rate to 30% of the configured value.", "Receiving tanks remain occupied longer; cargoes wait; downstream ready inventory can become constrained."),
+        ("04 — Weak refinery buffer", "TERRIBLE", "Set buffer capacity to three hours, zero opening buffer and a two-hour reorder trigger.", "Shortfall risk rises because the CDU has little decoupling capacity from tank and blend-cycle delays."),
+        ("05 — Over-mixing", "TERRIBLE", "Use 500 kW for eight hours and calculate specific mixing energy from the assay-derived batch mass.", "Energy-ceiling alert when P×t/m exceeds 50 J/kg; unnecessary energy cost and potential shear exposure."),
+        ("06 — Unstable blend permitted", "TERRIBLE", "Disable the CII hard block so an at/above-threshold recipe can proceed for consequence demonstration.", "Critical CII alert and sediment-risk flag on the blend tank; this is a demonstration mode, not an operating recommendation."),
+        ("07 — Excessive blend rate", "SUB-OPTIMUM", "Triple the aggregate blend draw rate, subject to the configured upper limit.", "Higher simultaneous source withdrawals; rate mismatch / readiness and tank allocation constraints become visible."),
+        ("08 — Restricted discharge", "SUB-OPTIMUM", "Reduce blend-tank discharge capacity to 20% of its configured value.", "Blend vessel remains occupied longer; next batch may be delayed and refinery buffer can deplete."),
+        ("09 — Conservative settling", "SUB-OPTIMUM", "Round settling dwell to at least 24-hour increments, increasing inventory tie-up.", "More crude remains unavailable in settling; the model reports readiness delays and any resulting shortfall."),
+        ("10 — Late batch trigger", "TERRIBLE", "Raise the blend-start buffer trigger to 2.5 times the operator setting.", "Batch initiation is delayed until the buffer is drawn down further; lower trigger timing increases starvation exposure."),
+    ]
+    for title, grade, practice, response in cases:
+        with st.expander(f"{title}  ·  {grade}", expanded=(title.startswith("01") or title.startswith("05") or title.startswith("06"))):
+            st.markdown(f"**Practice:** {practice}")
+            st.markdown(f"**Expected model response:** {response}")
     if simulation_result:
-        preview = simulation_result["planned_blend_properties"]
-        metrics = simulation_result["metrics"]
-        st.markdown("**1. Blend compatibility and asphaltene risk**")
-        st.write(
-            f"For the current refinery recipe, the calculated blend is {preview['api']:.2f} API with "
-            f"CII {preview['cii']:.3f}. The application classifies this as {cii_status(preview['cii'])[0].lower()} "
-            "under its configured screening bands. An unstable result is flagged / blocked according "
-            "to the control selected in the sidebar. This is a compatibility screen, not a prediction "
-            "of precipitation kinetics or deposit mass."
-        )
-        st.markdown("**2. Refinery starvation caused by scheduling and readiness**")
-        first_gap = "No feed shortfall occurred." if metrics["first_shortfall_h"] is None else f"First shortfall occurred at Day {metrics['first_shortfall_h'] / 24.0:.2f}."
-        st.write(
-            f"The simulated refinery demand was {metrics['demand_m3']:,.0f} m³ and the calculated "
-            f"unmet feed was {metrics['shortfall_m3']:,.0f} m³ (service level {metrics['service_level_pct']:.2f}%). "
-            f"{first_gap} Review the Gantt chart for receiving / settling congestion and gaps in ready crude inventory."
-        )
-        st.markdown("**3. Over-mixing — 500 kW for 8 hours**")
-        overmix_energy = mixing_energy_j_kg(500.0, 8.0, preview["mass_kg"])
-        st.write(
-            f"Using the active blend's calculated batch mass ({preview['mass_kg']:,.0f} kg), a 500 kW mixer "
-            f"operating for 8 hours would introduce {overmix_energy:.1f} J/kg. The configured ceiling is "
-            f"{energy_ceiling:.1f} J/kg, so this reference case is "
-            f"{'above' if overmix_energy > energy_ceiling else 'below'} the ceiling. The energy balance is "
-            "P × time divided by batch mass; local shear and droplet-size response are not resolved."
-        )
-        st.markdown("**4. Settling-time violation — premature use of unsettled crude**")
-        settling_rows = []
-        for crude_name, crude in st.session_state.crudes.items():
-            required_h = required_settling_hours(crude, settling_depth, droplet_um, water_density, settling_rounding)
-            early_h = min(24.0, required_h)
-            remaining_h = max(0.0, required_h - early_h)
-            settling_rows.append({
-                "Crude": crude_name,
-                "Required dwell (h)": required_h,
-                "Illustrative early draw at (h)": early_h,
-                "Dwell still outstanding (h)": remaining_h,
-                "Basis": "Validated override" if crude.get("settle_override_h") else "Stokes estimate",
-            })
-        st.dataframe(pd.DataFrame(settling_rows), hide_index=True, use_container_width=True)
-        st.write("The scheduler only draws from tanks in the READY state. It does not bypass the dwell timer to meet refinery demand; any resulting shortage is recorded as a refinery shortfall instead.")
-    else:
-        st.info("Case-study calculations will appear after a valid simulation.")
+        st.markdown("### Active run — calculated outcome")
+        m = simulation_result["metrics"]
+        p = simulation_result["planned_blend_properties"]
+        grade = "OPTIMUM" if m["service_level_pct"] >= 99.5 and not simulation_result["alerts"] else ("TERRIBLE" if m["service_level_pct"] < 95 or any(a["severity"] == "critical" for a in simulation_result["alerts"]) else "SUB-OPTIMUM")
+        x1, x2, x3, x4 = st.columns(4)
+        x1.metric("Run classification", grade)
+        x2.metric("Service level", f"{m['service_level_pct']:.2f}%")
+        x3.metric("Shortfall", f"{m['shortfall_m3']:,.0f} m³")
+        x4.metric("Assay-based CII", f"{p['cii']:.3f}")
+        if simulation_result["alerts"]:
+            st.dataframe(pd.DataFrame(simulation_result["alerts"])[["day", "severity", "category", "message"]], hide_index=True, use_container_width=True)
+        else:
+            st.success("No scheduler alerts were raised in this run.")
+    st.warning("The case grading is a transparent rule-based teaching classification, not an independently validated economic optimum. CII is a screening index; confirm compatibility with laboratory testing. Settling is an idealised Stokes estimate and should be calibrated to tank tests / operating data.")
 
 # --- USER MANUAL TAB
 with tab_manual:
