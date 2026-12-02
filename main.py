@@ -24,19 +24,878 @@ try:
 except Exception:  # Word manual is optional if python-docx is not installed.
     DOCX_AVAILABLE = False
 
-from tank_farm_engine import (
-    DEFAULT_CRUDES,
-    STATUS_ORDER,
-    api_to_sg,
-    blend_properties,
-    cii_status,
-    generate_arrival_plan,
-    mixing_energy_j_kg,
-    required_settling_hours,
-    simulate,
-    stokes_settling_hours,
-    target_batch_volumes,
-)
+# -----------------------------------------------------------------------------
+# EMBEDDED SCHEDULING ENGINE
+# This standalone build contains the calculation engine so no local module
+# import is required in Streamlit Cloud.
+# -----------------------------------------------------------------------------
+from dataclasses import dataclass, field
+from math import ceil, exp, isfinite, log
+from typing import Iterable, List, Sequence, Tuple
+
+from dataclasses import dataclass, field
+from math import ceil, exp, isfinite, log
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+EPS = 1e-6
+
+DEFAULT_CRUDES: Dict[str, Dict[str, Any]] = {
+    "Kirkuk": {
+        "api": 34.2,
+        "sg": 0.8539,
+        "visc_20": 8.684,
+        "visc_temp_c": 20.0,
+        "asphaltenes": 2.7,
+        "sulphur": 2.24,
+        "pour_point": -57.0,
+        "sara": {"S": 58.0, "A": 26.0, "R": 13.3, "As": 2.7},
+        "sara_source": "Provided default assay values",
+        "settle_override_h": None,
+    },
+    "Basrah Medium": {
+        "api": 28.2,
+        "sg": 0.8860,
+        "visc_20": 25.84,
+        "visc_temp_c": 20.0,
+        "asphaltenes": 3.4,
+        "sulphur": 3.54,
+        "pour_point": -51.0,
+        "sara": {"S": 48.0, "A": 28.0, "R": 20.6, "As": 3.4},
+        "sara_source": "Provided default assay values",
+        "settle_override_h": None,
+    },
+    "Turkish Blend (15 API)": {
+        "api": 15.0,
+        "sg": 0.9659,
+        "visc_20": 200.0,
+        "visc_temp_c": 20.0,
+        "asphaltenes": 7.0,
+        "sulphur": 4.5,
+        "pour_point": -20.0,
+        "sara": {"S": 35.0, "A": 29.0, "R": 29.0, "As": 7.0},
+        "sara_source": "Provided default assay values",
+        "settle_override_h": None,
+    },
+}
+
+STATUS_ORDER = ["empty", "receiving", "settling", "ready", "blending", "discharging", "cleaning"]
+
+
+def api_to_sg(api: float) -> float:
+    api = float(api)
+    if api <= -131.5:
+        raise ValueError("API gravity must be greater than -131.5.")
+    return 141.5 / (api + 131.5)
+
+
+def sg_to_api(sg: float) -> float:
+    sg = float(sg)
+    if sg <= 0:
+        raise ValueError("Specific gravity must be positive.")
+    return 141.5 / sg - 131.5
+
+
+def validate_crude_database(db: Mapping[str, Mapping[str, Any]]) -> None:
+    if not db:
+        raise ValueError("At least one crude must be defined.")
+    for name, crude in db.items():
+        if not name or not isinstance(name, str):
+            raise ValueError("Every crude must have a non-empty name.")
+        api = float(crude.get("api", 0))
+        sg = float(crude.get("sg", api_to_sg(api)))
+        visc = float(crude.get("visc_20", 0))
+        if api <= -131.5 or sg <= 0 or visc <= 0:
+            raise ValueError(f"{name}: API, SG and viscosity must be physically valid; viscosity must be > 0 cSt.")
+        sara = crude.get("sara", {})
+        missing = {"S", "A", "R", "As"} - set(sara)
+        if missing:
+            raise ValueError(f"{name}: SARA values are missing {', '.join(sorted(missing))}.")
+        values = [float(sara[k]) for k in ("S", "A", "R", "As")]
+        if any(v < 0 for v in values) or sum(values) <= 0:
+            raise ValueError(f"{name}: SARA fractions must be non-negative and have a positive sum.")
+
+
+def stokes_settling_hours(
+    crude: Mapping[str, Any],
+    depth_m: float = 15.0,
+    droplet_diameter_um: float = 150.0,
+    water_density_kg_m3: float = 1000.0,
+) -> float:
+    """Ideal Stokes settling time for a water droplet through crude, in hours.
+
+    The viscosity field is kinematic viscosity in cSt at its stated measurement /
+    operating temperature. It is converted to dynamic viscosity using the crude SG.
+    This is an ideal single-droplet estimate, not a substitute for a settling test.
+    """
+    if depth_m <= 0 or droplet_diameter_um <= 0 or water_density_kg_m3 <= 0:
+        raise ValueError("Settling depth, droplet diameter and water density must be positive.")
+
+    sg = float(crude.get("sg", api_to_sg(float(crude["api"]))))
+    visc_cst = float(crude.get("visc_20", 0.0))
+    if visc_cst <= 0 or sg <= 0:
+        raise ValueError("Crude viscosity and SG must be positive to calculate settling time.")
+
+    oil_density = sg * 1000.0
+    density_difference = water_density_kg_m3 - oil_density
+    if density_difference <= 0:
+        # A water droplet will not settle downward under this density assumption.
+        return float("inf")
+
+    dynamic_viscosity_pa_s = visc_cst * sg * 1e-3
+    diameter_m = droplet_diameter_um * 1e-6
+    velocity_m_s = (density_difference * diameter_m**2 * 9.81) / (18.0 * dynamic_viscosity_pa_s)
+    if velocity_m_s <= 0:
+        return float("inf")
+    return (depth_m / velocity_m_s) / 3600.0
+
+
+def required_settling_hours(
+    crude: Mapping[str, Any],
+    depth_m: float = 15.0,
+    droplet_diameter_um: float = 150.0,
+    water_density_kg_m3: float = 1000.0,
+    rounding_hours: float = 6.0,
+) -> float:
+    """Return the scheduler dwell time, rounded conservatively to a time interval.
+
+    A non-null `settle_override_h` is an explicit operator-entered, validated
+    operating override. Otherwise the Stokes estimate is used.
+    """
+    override = crude.get("settle_override_h")
+    raw = float(override) if override not in (None, "", 0, 0.0) else stokes_settling_hours(
+        crude, depth_m, droplet_diameter_um, water_density_kg_m3
+    )
+    if not isfinite(raw):
+        return float("inf")
+    if raw < 0:
+        raise ValueError("Settling time cannot be negative.")
+    if rounding_hours <= 0:
+        return raw
+    return ceil(max(raw, EPS) / rounding_hours) * rounding_hours
+
+
+def blend_properties(volumes_m3: Mapping[str, float], db: Mapping[str, Mapping[str, Any]]) -> Optional[Dict[str, float]]:
+    """Calculate blend SG/API, mass-weighted SARA/CII and log-blended viscosity."""
+    clean_volumes = {c: max(0.0, float(v)) for c, v in volumes_m3.items() if float(v) > EPS}
+    total_volume = sum(clean_volumes.values())
+    if total_volume <= EPS:
+        return None
+
+    masses = {c: clean_volumes[c] * float(db[c]["sg"]) for c in clean_volumes}
+    total_mass = sum(masses.values())
+    if total_mass <= EPS:
+        return None
+    blend_sg = total_mass / total_volume
+    blend_api = sg_to_api(blend_sg)
+    mass_fractions = {c: masses[c] / total_mass for c in masses}
+
+    sara_mix: Dict[str, float] = {}
+    for component in ("S", "A", "R", "As"):
+        sara_mix[component] = sum(
+            mass_fractions[c] * float(db[c]["sara"][component]) for c in mass_fractions
+        )
+
+    denominator = sara_mix["R"] + sara_mix["A"]
+    cii = (sara_mix["S"] + sara_mix["As"]) / denominator if denominator > EPS else float("inf")
+    log_visc = sum(
+        mass_fractions[c] * log(max(0.01, float(db[c]["visc_20"]))) for c in mass_fractions
+    )
+    return {
+        "volume_m3": total_volume,
+        "mass_kg": total_mass * 1000.0,
+        "sg": blend_sg,
+        "api": blend_api,
+        "cii": cii,
+        "S": sara_mix["S"],
+        "A": sara_mix["A"],
+        "R": sara_mix["R"],
+        "As": sara_mix["As"],
+        "visc_20": exp(log_visc),
+    }
+
+
+def cii_status(cii: float, stable_limit: float = 0.70, unstable_limit: float = 0.90) -> Tuple[str, str]:
+    if cii < stable_limit:
+        return "Stable", "🟢"
+    if cii < unstable_limit:
+        return "Borderline", "🟡"
+    return "Unstable", "🔴"
+
+
+def normalize_composition(composition: Mapping[str, float], db: Mapping[str, Any], tolerance: float = 1e-6) -> Dict[str, float]:
+    unknown = set(composition) - set(db)
+    if unknown:
+        raise ValueError(f"Unknown crude(s) in refinery composition: {', '.join(sorted(unknown))}.")
+    vals = {c: float(v) for c, v in composition.items()}
+    if any(v < 0 for v in vals.values()):
+        raise ValueError("Refinery mass fractions cannot be negative.")
+    total = sum(vals.values())
+    if total <= EPS:
+        raise ValueError("At least one refinery crude mass fraction must be greater than zero.")
+    if abs(total - 1.0) > tolerance:
+        raise ValueError(f"Refinery mass fractions must sum to 1.000; current total is {total:.4f}.")
+    return {c: v / total for c, v in vals.items() if v > EPS}
+
+
+def target_batch_volumes(batch_capacity_m3: float, composition: Mapping[str, float], db: Mapping[str, Any]) -> Dict[str, float]:
+    """Convert refinery mass fractions to crude volumes for a fixed blend volume."""
+    if batch_capacity_m3 <= 0:
+        raise ValueError("Blend batch capacity must be positive.")
+    mf = normalize_composition(composition, db)
+    denominator = sum(mf[c] / float(db[c]["sg"]) for c in mf)
+    total_mass_t = batch_capacity_m3 / denominator
+    volumes = {c: mf[c] * total_mass_t / float(db[c]["sg"]) for c in mf}
+    # Remove harmless floating-point drift from the last component.
+    last = next(reversed(volumes))
+    volumes[last] += batch_capacity_m3 - sum(volumes.values())
+    return volumes
+
+
+def mixing_energy_j_kg(power_kw: float, duration_h: float, batch_mass_kg: float) -> float:
+    if power_kw < 0 or duration_h < 0 or batch_mass_kg <= 0:
+        raise ValueError("Mixer power and duration must be non-negative and batch mass must be positive.")
+    return (float(power_kw) * 1000.0 * float(duration_h) * 3600.0) / float(batch_mass_kg)
+
+
+def _new_tank(tank_id: int) -> Dict[str, Any]:
+    return {
+        "id": tank_id,
+        "status": "empty",
+        "volume": 0.0,
+        "crude": None,
+        "timer_h": 0.0,
+        "settle_required_h": 0.0,
+        "ready_since_h": None,
+        "receiving_remaining": 0.0,
+        "shipment_id": None,
+        "composition": None,
+        "blend_target": None,
+        "blend_drawn": None,
+        "blend_props": None,
+        "batch_id": None,
+        "mix_started": False,
+        "mix_remaining_h": 0.0,
+        "mix_energy_j_kg": None,
+        "cii": None,
+        "sediment_flag": False,
+    }
+
+
+def _copy_tank_snapshot(tank: Mapping[str, Any], t_h: float) -> Dict[str, Any]:
+    return {
+        "t": float(t_h),
+        "tank": int(tank["id"]),
+        "status": tank["status"],
+        "volume": float(tank["volume"]),
+        "crude": tank["crude"],
+        "composition": dict(tank["composition"]) if tank["composition"] else None,
+        "cii": tank["cii"],
+        "timer_h": float(tank["timer_h"]),
+        "settle_required_h": float(tank["settle_required_h"]),
+        "receiving_remaining_m3": float(tank["receiving_remaining"]),
+        "mix_energy_j_kg": tank["mix_energy_j_kg"],
+        "sediment_flag": bool(tank["sediment_flag"]),
+        "batch_id": tank["batch_id"],
+    }
+
+
+def _clear_tank(tank: Dict[str, Any]) -> None:
+    tank.update({
+        "status": "empty",
+        "volume": 0.0,
+        "crude": None,
+        "timer_h": 0.0,
+        "settle_required_h": 0.0,
+        "ready_since_h": None,
+        "receiving_remaining": 0.0,
+        "shipment_id": None,
+        "composition": None,
+        "blend_target": None,
+        "blend_drawn": None,
+        "blend_props": None,
+        "batch_id": None,
+        "mix_started": False,
+        "mix_remaining_h": 0.0,
+        "mix_energy_j_kg": None,
+        "cii": None,
+        "sediment_flag": False,
+    })
+
+
+def _normalise_arrivals(arrivals: Iterable[Mapping[str, Any]], db: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    clean: List[Dict[str, Any]] = []
+    for i, item in enumerate(arrivals):
+        crude = str(item.get("crude", "")).strip()
+        if crude not in db:
+            raise ValueError(f"Arrival {i + 1}: unknown crude '{crude}'.")
+        volume = float(item.get("volume_m3", item.get("volume", 0.0)))
+        if volume <= 0:
+            raise ValueError(f"Arrival {i + 1}: cargo volume must be greater than zero.")
+        if "eta_hours" in item:
+            eta_h = float(item["eta_hours"])
+        else:
+            eta_h = float(item.get("eta_day", item.get("eta", 0.0))) * 24.0
+        if eta_h < 0:
+            raise ValueError(f"Arrival {i + 1}: arrival time cannot be negative.")
+        clean.append({
+            "id": str(item.get("id", f"CARGO-{i + 1:03d}")),
+            "crude": crude,
+            "volume_m3": volume,
+            "remaining_to_allocate": volume,
+            "eta_hours": eta_h,
+            "wait_alerted": False,
+        })
+    return sorted(clean, key=lambda x: (x["eta_hours"], x["id"]))
+
+
+def simulate(
+    arrivals: Iterable[Mapping[str, Any]],
+    demand: Mapping[str, Any],
+    db: Mapping[str, Mapping[str, Any]],
+    config: Mapping[str, Any],
+    horizon_days: Optional[float] = None,
+    step_hours: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Run a discrete-time, nine-tank dynamic-role simulation.
+
+    `demand` expects `rate` (m3/day) and `composition` (mass fractions).
+    `arrivals` accepts `{crude, volume_m3, eta_day}` or `{crude, volume, eta_hours}`.
+    """
+    validate_crude_database(db)
+    rate_m3_day = float(demand.get("rate_m3_day", demand.get("rate", 0.0)))
+    horizon_days = float(horizon_days if horizon_days is not None else demand.get("horizon", 60.0))
+    step_hours = float(step_hours if step_hours is not None else config.get("step_hours", 1.0))
+    if rate_m3_day <= 0 or horizon_days <= 0 or step_hours <= 0:
+        raise ValueError("Refinery rate, planning horizon and simulation time step must be positive.")
+
+    working_cap = float(config.get("working_cap_m3", config.get("working", 90000.0)))
+    fill_rate = float(config.get("fill_rate_m3_h", config.get("fill_rate_high", 1800.0)))
+    blend_rate = float(config.get("blend_rate_m3_h", config.get("blend_rate", 1200.0)))
+    discharge_rate = float(config.get("discharge_rate_m3_h", config.get("discharge_rate", 2200.0)))
+    clean_h = float(config.get("clean_h", 48.0))
+    mixing_power_kw = float(config.get("mixing_power_kw", 200.0))
+    mixing_duration_h = float(config.get("mixing_duration_h", 2.0))
+    mixing_ceiling = float(config.get("mixing_energy_ceiling_j_kg", 50.0))
+    block_unstable = bool(config.get("block_unstable_blends", True))
+    block_energy = bool(config.get("block_energy_overrun", True))
+    unstable_threshold = float(config.get("unstable_cii_threshold", 0.90))
+    depth_m = float(config.get("settling_depth_m", 15.0))
+    droplet_um = float(config.get("droplet_diameter_um", 150.0))
+    water_density = float(config.get("water_density_kg_m3", 1000.0))
+    settling_rounding_h = float(config.get("settling_rounding_h", 6.0))
+    buffer_capacity_h = float(config.get("refinery_buffer_capacity_h", 24.0))
+    buffer_target_h = float(config.get("refinery_buffer_target_h", 12.0))
+    initial_buffer_h = float(config.get("initial_refinery_buffer_h", 8.0))
+    n_tanks = int(config.get("n_tanks", 9))
+
+    numeric_config = [working_cap, fill_rate, blend_rate, discharge_rate, clean_h, mixing_ceiling,
+                      depth_m, droplet_um, water_density, buffer_capacity_h, buffer_target_h]
+    if any(v < 0 for v in numeric_config) or working_cap <= 0 or fill_rate <= 0 or blend_rate <= 0 or discharge_rate <= 0 or n_tanks < 1:
+        raise ValueError("Tank capacities, process rates, time and buffer parameters must be valid positive values.")
+    if mixing_power_kw < 0 or mixing_duration_h < 0 or clean_h < 0:
+        raise ValueError("Mixer power, mixer duration and cleaning time cannot be negative.")
+    if unstable_threshold <= 0 or mixing_ceiling <= 0:
+        raise ValueError("CII and mixing-energy thresholds must be positive.")
+
+    composition = normalize_composition(demand.get("composition", {}), db)
+    batch_volumes = target_batch_volumes(working_cap, composition, db)
+    planned_blend_props = blend_properties(batch_volumes, db)
+    assert planned_blend_props is not None
+    batch_mass_kg = planned_blend_props["mass_kg"]
+    planned_energy = mixing_energy_j_kg(mixing_power_kw, mixing_duration_h, batch_mass_kg)
+
+    shipments = _normalise_arrivals(arrivals, db)
+    tanks = [_new_tank(i + 1) for i in range(n_tanks)]
+    rate_m3_h = rate_m3_day / 24.0
+    buffer_capacity = buffer_capacity_h * rate_m3_h
+    refinery_buffer = min(buffer_capacity, max(0.0, initial_buffer_h * rate_m3_h))
+    reorder_level = min(buffer_capacity, max(0.0, buffer_target_h * rate_m3_h))
+
+    events: List[Dict[str, Any]] = []
+    batches: List[Dict[str, Any]] = []
+    alerts: List[Dict[str, Any]] = []
+    seen_alert_keys: set = set()
+
+    total_demand = 0.0
+    total_delivered = 0.0
+    total_shortfall = 0.0
+    peak_buffer = refinery_buffer
+    shortfall_steps = 0
+    first_shortfall_h: Optional[float] = None
+    shortfall_active = False
+    no_ready_wait_seen = False
+    no_blend_tank_wait_seen = False
+    batch_counter = 0
+    settling_release_violations = 0
+
+    def add_alert(t_h: float, severity: str, category: str, message: str, key: Optional[str] = None) -> None:
+        if key is not None:
+            if key in seen_alert_keys:
+                return
+            seen_alert_keys.add(key)
+        alerts.append({
+            "t": float(t_h),
+            "day": float(t_h) / 24.0,
+            "severity": severity,
+            "category": category,
+            "message": message,
+        })
+
+    # Forecast alerts are raised at simulation start, even when a lack of ready
+    # inventory means the scheduler cannot reach the blending decision yet.
+    if planned_blend_props["cii"] >= unstable_threshold:
+        add_alert(0.0, "critical", "unstable_blend",
+                  f"Refinery recipe forecast CII {planned_blend_props['cii']:.3f} is at/above the {unstable_threshold:.2f} instability threshold.",
+                  key="blocked_unstable_blend" if block_unstable else "planned_unstable_blend")
+    elif planned_blend_props["cii"] >= 0.70:
+        add_alert(0.0, "warning", "borderline_blend",
+                  f"Refinery recipe forecast CII {planned_blend_props['cii']:.3f} is in the borderline screening band.",
+                  key="planned_borderline_blend")
+    if planned_energy > mixing_ceiling + EPS:
+        add_alert(0.0, "critical", "mixing_energy",
+                  f"Forecast mixing energy {planned_energy:.1f} J/kg exceeds the {mixing_ceiling:.1f} J/kg ceiling.",
+                  key="blocked_mixing_energy" if block_energy else "planned_mixing_energy")
+
+    def projected_missing_crudes(t_h: float) -> List[str]:
+        """List recipe components still short of one batch of usable / due stock."""
+        projected = {c: 0.0 for c in composition}
+        for tk in tanks:
+            crude = tk.get("crude")
+            if crude not in projected:
+                continue
+            if tk["status"] in ("ready", "settling"):
+                projected[crude] += float(tk["volume"])
+            elif tk["status"] == "receiving":
+                projected[crude] += float(tk["volume"]) + float(tk["receiving_remaining"])
+        for shipment in shipments:
+            if shipment["eta_hours"] <= t_h + EPS and shipment["remaining_to_allocate"] > EPS:
+                if shipment["crude"] in projected:
+                    projected[shipment["crude"]] += float(shipment["remaining_to_allocate"])
+        # Material already committed to an active blend cannot be counted twice.
+        for tk in tanks:
+            if tk["status"] == "blending" and tk.get("blend_target"):
+                for crude, target in tk["blend_target"].items():
+                    projected[crude] = max(0.0, projected.get(crude, 0.0) - max(0.0, target - (tk.get("blend_drawn") or {}).get(crude, 0.0)))
+        return [c for c in batch_volumes if projected.get(c, 0.0) + EPS < batch_volumes[c]]
+
+    def assign_due_shipments(t_h: float) -> None:
+        # Each shipment can be split across any empty tanks. No tank is reserved
+        # permanently for a crude or role. One empty tank is held back only when
+        # current / due inventory can already support a blend batch.
+        for shipment in shipments:
+            if shipment["eta_hours"] > t_h + EPS or shipment["remaining_to_allocate"] <= EPS:
+                continue
+            while shipment["remaining_to_allocate"] > EPS:
+                empty_tanks = [tk for tk in tanks if tk["status"] == "empty"]
+                missing_crudes = projected_missing_crudes(t_h)
+                reserve_count = (1 + len(missing_crudes)) if bool(config.get("reserve_empty_for_blend", True)) else 0
+                allocatable = empty_tanks[: max(0, len(empty_tanks) - reserve_count)]
+                reserve_for_blend_or_recipe = reserve_count > 0 and len(empty_tanks) <= reserve_count
+                if not allocatable:
+                    if not shipment["wait_alerted"]:
+                        if empty_tanks and reserve_for_blend_or_recipe:
+                            reserve_reason = ", ".join(missing_crudes) if missing_crudes else "blend vessel"
+                            add_alert(
+                                t_h, "warning", "arrival_queued_for_blend_capacity",
+                                f"{shipment['id']} ({shipment['crude']}) is queued while empty tank capacity is reserved for the blend vessel / missing recipe crude(s): {reserve_reason}. "
+                                f"{shipment['remaining_to_allocate']:,.0f} m³ remains unallocated; cargo is not discarded.",
+                                key=f"arrival_reserved_{shipment['id']}",
+                            )
+                        else:
+                            add_alert(
+                                t_h, "critical", "arrival_capacity",
+                                f"No empty tank is available for {shipment['id']} ({shipment['crude']}, "
+                                f"{shipment['remaining_to_allocate']:,.0f} m³ still waiting). Cargo remains queued; it is not discarded.",
+                                key=f"arrival_wait_{shipment['id']}",
+                            )
+                        shipment["wait_alerted"] = True
+                    break
+                tank = allocatable[0]
+                allocated = min(working_cap, shipment["remaining_to_allocate"])
+                tank.update({
+                    "status": "receiving",
+                    "volume": 0.0,
+                    "crude": shipment["crude"],
+                    "timer_h": 0.0,
+                    "settle_required_h": 0.0,
+                    "ready_since_h": None,
+                    "receiving_remaining": allocated,
+                    "shipment_id": shipment["id"],
+                    "composition": None,
+                    "blend_target": None,
+                    "blend_drawn": None,
+                    "blend_props": None,
+                    "batch_id": None,
+                    "mix_started": False,
+                    "mix_remaining_h": 0.0,
+                    "mix_energy_j_kg": None,
+                    "cii": None,
+                    "sediment_flag": False,
+                })
+                shipment["remaining_to_allocate"] -= allocated
+
+    def try_start_blend(t_h: float) -> None:
+        nonlocal batch_counter, no_ready_wait_seen, no_blend_tank_wait_seen
+        if refinery_buffer > reorder_level + EPS:
+            return
+        if any(tk["status"] == "blending" for tk in tanks):
+            return
+
+        empty_tanks = [tk for tk in tanks if tk["status"] == "empty"]
+        if not empty_tanks:
+            if not no_blend_tank_wait_seen:
+                add_alert(t_h, "warning", "blend_capacity",
+                          "Refinery buffer is below the blend trigger, but no empty tank is available to act as the blend tank.",
+                          key="no_empty_blend_tank")
+                no_blend_tank_wait_seen = True
+            return
+
+        ready_inventory: Dict[str, float] = {c: 0.0 for c in composition}
+        for tk in tanks:
+            if tk["status"] == "ready" and tk["crude"] in ready_inventory:
+                ready_inventory[tk["crude"]] += float(tk["volume"])
+        missing = {c: max(0.0, batch_volumes[c] - ready_inventory.get(c, 0.0))
+                   for c in batch_volumes if ready_inventory.get(c, 0.0) + EPS < batch_volumes[c]}
+        if missing:
+            if not no_ready_wait_seen:
+                details = "; ".join(f"{c}: short {v:,.0f} m³ of ready crude" for c, v in missing.items())
+                add_alert(t_h, "warning", "blend_readiness",
+                          "Blend held until every demanded crude is in a READY tank. " + details,
+                          key="insufficient_ready_inventory")
+                no_ready_wait_seen = True
+            return
+        no_ready_wait_seen = False
+        no_blend_tank_wait_seen = False
+
+        cii = planned_blend_props["cii"]
+        energy = planned_energy
+        if cii >= unstable_threshold and block_unstable:
+            add_alert(t_h, "critical", "unstable_blend",
+                      f"Blend blocked before charging: predicted CII {cii:.3f} is at/above the {unstable_threshold:.2f} instability threshold.",
+                      key="blocked_unstable_blend")
+            return
+        if energy > mixing_ceiling + EPS and block_energy:
+            add_alert(t_h, "critical", "mixing_energy",
+                      f"Blend blocked before charging: predicted mixing energy {energy:.1f} J/kg exceeds the {mixing_ceiling:.1f} J/kg ceiling.",
+                      key="blocked_mixing_energy")
+            return
+
+        batch_counter += 1
+        tank = empty_tanks[0]
+        tank.update({
+            "status": "blending",
+            "volume": 0.0,
+            "crude": None,
+            "timer_h": 0.0,
+            "settle_required_h": 0.0,
+            "ready_since_h": None,
+            "receiving_remaining": 0.0,
+            "shipment_id": None,
+            "composition": dict(composition),
+            "blend_target": dict(batch_volumes),
+            "blend_drawn": {c: 0.0 for c in batch_volumes},
+            "blend_props": dict(planned_blend_props),
+            "batch_id": batch_counter,
+            "mix_started": False,
+            "mix_remaining_h": 0.0,
+            "mix_energy_j_kg": energy,
+            "cii": cii,
+            "sediment_flag": cii >= unstable_threshold,
+        })
+        batch = {
+            "batch_id": batch_counter,
+            "start_h": float(t_h),
+            "tank": int(tank["id"]),
+            "volume_m3": working_cap,
+            "composition_mass_fraction": dict(composition),
+            "required_volumes_m3": dict(batch_volumes),
+            "api": planned_blend_props["api"],
+            "sg": planned_blend_props["sg"],
+            "cii": cii,
+            "cii_status": cii_status(cii, unstable_limit=unstable_threshold)[0],
+            "viscosity_cst_estimate": planned_blend_props["visc_20"],
+            "mass_kg": batch_mass_kg,
+            "mixing_energy_j_kg": energy,
+            "mixing_energy_ceiling_j_kg": mixing_ceiling,
+            "charge_complete_h": None,
+            "mix_complete_h": None,
+            "discharge_complete_h": None,
+        }
+        batches.append(batch)
+        if cii >= unstable_threshold:
+            add_alert(t_h, "critical", "unstable_blend",
+                      f"Blend batch {batch_counter} started with CII {cii:.3f}; unstable compatibility risk is enabled for this run.",
+                      key=f"unstable_batch_{batch_counter}")
+        elif cii >= 0.70:
+            add_alert(t_h, "warning", "borderline_blend",
+                      f"Blend batch {batch_counter} has borderline CII {cii:.3f}.",
+                      key=f"borderline_batch_{batch_counter}")
+        if energy > mixing_ceiling + EPS:
+            add_alert(t_h, "critical", "mixing_energy",
+                      f"Blend batch {batch_counter} mixing energy is {energy:.1f} J/kg, above the {mixing_ceiling:.1f} J/kg ceiling.",
+                      key=f"energy_batch_{batch_counter}")
+
+    horizon_h = horizon_days * 24.0
+    t_h = 0.0
+    while t_h < horizon_h - EPS:
+        dt = min(step_hours, horizon_h - t_h)
+        assign_due_shipments(t_h)
+        try_start_blend(t_h)
+
+        # Preserve state-at-start so a tank cannot settle and be drawn from in
+        # the same interval, or finish mixing and discharge in that same interval.
+        status_at_start = {int(tk["id"]): tk["status"] for tk in tanks}
+        for tk in tanks:
+            events.append(_copy_tank_snapshot(tk, t_h))
+
+        # 1) Receiving: one crude per tank; oversized cargoes are split across tanks.
+        for tk in tanks:
+            if status_at_start[tk["id"]] != "receiving":
+                continue
+            available_space = max(0.0, working_cap - tk["volume"])
+            add = min(fill_rate * dt, available_space, tk["receiving_remaining"])
+            tk["volume"] += add
+            tk["receiving_remaining"] -= add
+            if tk["receiving_remaining"] <= EPS or tk["volume"] >= working_cap - EPS:
+                tk["status"] = "settling"
+                tk["timer_h"] = 0.0
+                tk["settle_required_h"] = required_settling_hours(
+                    db[tk["crude"]], depth_m, droplet_um, water_density, settling_rounding_h
+                )
+                tk["shipment_id"] = None
+
+        # 2) Settling: only tanks already settling at the beginning of this step tick.
+        for tk in tanks:
+            if status_at_start[tk["id"]] != "settling":
+                continue
+            tk["timer_h"] += dt
+            if tk["timer_h"] + EPS >= tk["settle_required_h"]:
+                tk["status"] = "ready"
+                tk["ready_since_h"] = t_h + dt
+                tk["timer_h"] = tk["settle_required_h"]
+
+        # 3) Blending: total source draw rate is capped across all crude components.
+        for blend_tank in tanks:
+            if status_at_start[blend_tank["id"]] != "blending":
+                continue
+
+            if blend_tank["mix_started"]:
+                blend_tank["mix_remaining_h"] = max(0.0, blend_tank["mix_remaining_h"] - dt)
+                blend_tank["timer_h"] += dt
+                if blend_tank["mix_remaining_h"] <= EPS:
+                    blend_tank["status"] = "discharging"
+                    for batch in batches:
+                        if batch["batch_id"] == blend_tank["batch_id"]:
+                            batch["mix_complete_h"] = t_h + dt
+                            break
+                continue
+
+            targets = blend_tank["blend_target"] or {}
+            drawn = blend_tank["blend_drawn"] or {}
+            remaining_by_crude = {c: max(0.0, targets[c] - drawn.get(c, 0.0)) for c in targets}
+            total_remaining = sum(remaining_by_crude.values())
+            total_to_draw = min(blend_rate * dt, total_remaining)
+            if total_to_draw > EPS and total_remaining > EPS:
+                # Pro-rata allocation of the tank's total blend draw rate.
+                for crude, remaining in remaining_by_crude.items():
+                    quota = total_to_draw * remaining / total_remaining
+                    if quota <= EPS:
+                        continue
+                    source_tanks = sorted(
+                        [src for src in tanks
+                         if src["status"] == "ready"
+                         and status_at_start[src["id"]] == "ready"
+                         and src["crude"] == crude
+                         and src["volume"] > EPS],
+                        key=lambda src: (src["ready_since_h"] if src["ready_since_h"] is not None else 0.0, src["id"]),
+                    )
+                    for src in source_tanks:
+                        take = min(float(src["volume"]), quota)
+                        src["volume"] -= take
+                        drawn[crude] = drawn.get(crude, 0.0) + take
+                        quota -= take
+                        if src["volume"] <= EPS:
+                            src["volume"] = 0.0
+                            src["status"] = "cleaning"
+                            src["timer_h"] = 0.0
+                            src["crude"] = None
+                            src["ready_since_h"] = None
+                        if quota <= EPS:
+                            break
+            blend_tank["volume"] = sum(drawn.values())
+            blend_tank["blend_drawn"] = drawn
+            fully_charged = all(drawn.get(c, 0.0) + 1e-3 >= targets[c] for c in targets)
+            if fully_charged:
+                blend_tank["volume"] = sum(targets.values())
+                blend_tank["mix_started"] = True
+                blend_tank["mix_remaining_h"] = mixing_duration_h
+                blend_tank["timer_h"] = 0.0
+                for batch in batches:
+                    if batch["batch_id"] == blend_tank["batch_id"]:
+                        batch["charge_complete_h"] = t_h + dt
+                        break
+                if mixing_duration_h <= EPS:
+                    blend_tank["status"] = "discharging"
+                    for batch in batches:
+                        if batch["batch_id"] == blend_tank["batch_id"]:
+                            batch["mix_complete_h"] = t_h + dt
+                            break
+
+        # 4) Discharge blend tanks into the refinery buffer, subject to buffer capacity.
+        for tk in tanks:
+            if status_at_start[tk["id"]] != "discharging" or tk["status"] != "discharging":
+                continue
+            free_buffer = max(0.0, buffer_capacity - refinery_buffer)
+            take = min(float(tk["volume"]), discharge_rate * dt, free_buffer)
+            if take > EPS:
+                tk["volume"] -= take
+                refinery_buffer += take
+                total_delivered += take
+            if tk["volume"] <= EPS:
+                finished_batch_id = tk.get("batch_id")
+                tk["volume"] = 0.0
+                tk["status"] = "cleaning"
+                tk["timer_h"] = 0.0
+                tk["composition"] = None
+                tk["blend_target"] = None
+                tk["blend_drawn"] = None
+                tk["blend_props"] = None
+                tk["batch_id"] = None
+                tk["mix_started"] = False
+                tk["mix_remaining_h"] = 0.0
+                tk["cii"] = None
+                tk["sediment_flag"] = False
+                for batch in batches:
+                    if batch["batch_id"] == finished_batch_id:
+                        batch["discharge_complete_h"] = t_h + dt
+                        break
+
+        # 5) Cleaning after crude drawdown or blend discharge.
+        for tk in tanks:
+            if status_at_start[tk["id"]] != "cleaning":
+                continue
+            tk["timer_h"] += dt
+            if tk["timer_h"] + EPS >= clean_h:
+                _clear_tank(tk)
+
+        # 6) Refinery withdrawal from the buffer. Any deficit is recorded explicitly.
+        requested = rate_m3_h * dt
+        total_demand += requested
+        consumed = min(refinery_buffer, requested)
+        refinery_buffer -= consumed
+        shortfall = requested - consumed
+        total_shortfall += shortfall
+        if shortfall > 1e-3:
+            shortfall_steps += 1
+            if first_shortfall_h is None:
+                first_shortfall_h = t_h + dt
+            if not shortfall_active:
+                add_alert(t_h + dt, "critical", "refinery_shortfall",
+                          f"Refinery feed shortfall begins: {shortfall:,.0f} m³ unmet in this {dt:g}-hour interval.",
+                          key=f"shortfall_episode_{len([a for a in alerts if a['category']=='refinery_shortfall']) + 1}")
+            shortfall_active = True
+        else:
+            shortfall_active = False
+
+        peak_buffer = max(peak_buffer, refinery_buffer)
+        t_h += dt
+
+    # Final point so Gantt / 3D views represent the end of the horizon.
+    for tk in tanks:
+        events.append(_copy_tank_snapshot(tk, horizon_h))
+
+    # Identify any shipments that could not be allocated before the horizon ended.
+    unallocated_arrivals = [
+        {"id": s["id"], "crude": s["crude"], "remaining_m3": s["remaining_to_allocate"], "eta_hours": s["eta_hours"]}
+        for s in shipments if s["remaining_to_allocate"] > EPS
+    ]
+    receiving_remaining = [
+        {"tank": int(tk["id"]), "crude": tk["crude"], "remaining_m3": float(tk["receiving_remaining"])}
+        for tk in tanks if tk["status"] == "receiving" and tk["receiving_remaining"] > EPS
+    ]
+    for s in unallocated_arrivals:
+        add_alert(horizon_h, "warning", "unreceived_arrival",
+                  f"{s['id']} has {s['remaining_m3']:,.0f} m³ still waiting for tank capacity at the end of the horizon.",
+                  key=f"unreceived_end_{s['id']}")
+    for remaining in receiving_remaining:
+        add_alert(horizon_h, "warning", "incomplete_receiving",
+                  f"Tank {remaining['tank']} still has {remaining['remaining_m3']:,.0f} m³ of allocated cargo to receive at the end of the horizon.",
+                  key=f"incomplete_receiving_end_{remaining['tank']}")
+
+    service_level = 100.0 * (1.0 - total_shortfall / total_demand) if total_demand > EPS else 100.0
+    completed_batches = [b for b in batches if b["mix_complete_h"] is not None]
+    final_snapshot = [_copy_tank_snapshot(tk, horizon_h) for tk in tanks]
+    metrics = {
+        "horizon_days": horizon_days,
+        "demand_m3": total_demand,
+        "delivered_to_refinery_buffer_m3": total_delivered,
+        "shortfall_m3": total_shortfall,
+        "service_level_pct": max(0.0, min(100.0, service_level)),
+        "shortfall_steps": shortfall_steps,
+        "first_shortfall_h": first_shortfall_h,
+        "peak_refinery_buffer_m3": peak_buffer,
+        "ending_refinery_buffer_m3": refinery_buffer,
+        "batches_started": len(batches),
+        "batches_charged_and_mixed": len(completed_batches),
+        "unallocated_arrivals": unallocated_arrivals,
+        "receiving_remaining": receiving_remaining,
+        "settling_release_violations": settling_release_violations,
+        "batch_capacity_m3": working_cap,
+        "required_volume_per_batch_m3": dict(batch_volumes),
+        "blend_preview": dict(planned_blend_props),
+        "mixing_energy_preview_j_kg": planned_energy,
+        "mixing_energy_ceiling_j_kg": mixing_ceiling,
+        "required_settling_hours_by_crude": {
+            c: required_settling_hours(db[c], depth_m, droplet_um, water_density, settling_rounding_h)
+            for c in db
+        },
+    }
+    return {
+        "events": events,
+        "batches": batches,
+        "alerts": alerts,
+        "metrics": metrics,
+        "final_snapshot": final_snapshot,
+        "planned_batch_volumes": batch_volumes,
+        "planned_blend_properties": planned_blend_props,
+        "planned_mixing_energy_j_kg": planned_energy,
+    }
+
+
+def generate_arrival_plan(
+    demand: Mapping[str, Any],
+    db: Mapping[str, Mapping[str, Any]],
+    horizon_days: float,
+    working_cap_m3: float,
+) -> List[Dict[str, Any]]:
+    """Create a starter cargo plan from refinery demand, evenly spaced by crude.
+
+    This is a planning template, not an optimised vessel nomination schedule.
+    Each shipment is capped at one tank's working capacity so it can be received
+    by the dynamic tank allocator without mixing crudes in a tank.
+    """
+    rate = float(demand.get("rate_m3_day", demand.get("rate", 0.0)))
+    composition = normalize_composition(demand.get("composition", {}), db)
+    if rate <= 0 or horizon_days <= 0 or working_cap_m3 <= 0:
+        raise ValueError("Demand rate, horizon and tank working capacity must be positive.")
+    batch_vols = target_batch_volumes(working_cap_m3, composition, db)
+    required_total = {c: v * (rate * horizon_days / working_cap_m3) for c, v in batch_vols.items()}
+
+    rows: List[Dict[str, Any]] = []
+    for crude, total_volume in required_total.items():
+        count = max(1, int(ceil(total_volume / working_cap_m3)))
+        remaining = total_volume
+        for i in range(count):
+            parcel = min(working_cap_m3, remaining)
+            if parcel <= EPS:
+                continue
+            eta_day = 0.0 if count == 1 else (i * horizon_days / count)
+            rows.append({"crude": crude, "volume_m3": round(parcel, 1), "eta_day": round(eta_day, 2)})
+            remaining -= parcel
+    rows.sort(key=lambda r: (r["eta_day"], r["crude"]))
+    for i, row in enumerate(rows, 1):
+        row["cargo_id"] = f"CARGO-{i:03d}"
+    return rows
 
 
 st.set_page_config(
