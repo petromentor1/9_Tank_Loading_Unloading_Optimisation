@@ -1,8 +1,3 @@
-That `SyntaxError` happened because stray plain text from the earlier console output (`9x100k bbl simulation solved successfully. Total 7-day draw (kbbl): 385.0`) ended up pasted around line 303 of `/mount/src/9_tank_loading_unloading_optimisation/main.py` outside a comment or string.
-
-Delete any non-Python log/print lines around line 303 (and anywhere else in `main.py`), or replace `main.py` with the clean version below:
-
-```python
 import io
 import json
 import time
@@ -556,5 +551,3 @@ with tab4:
     df_a = pd.DataFrame.from_dict(assays, orient="index")
     df_a["sara_cii"] = [round(sara_cii_from_row(v), 3) for v in assays.values()]
     st.dataframe(df_a, use_container_width=True)
-
-```
